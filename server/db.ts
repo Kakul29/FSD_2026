@@ -1,3 +1,4 @@
+import dns from 'node:dns';
 import mongoose from 'mongoose';
 import { ensureDemoUserInMongo } from './models/User';
 
@@ -12,6 +13,15 @@ export async function connectDB(): Promise<boolean> {
     isConnected = false;
     connectionError = 'MONGODB_URI not configured. Using resilient in-memory store.';
     return false;
+  }
+
+  // Node on Windows sometimes reports only 127.0.0.1 as its DNS server (e.g. routers that hand out
+  // IPv6 DNS), which breaks the SRV lookup for mongodb+srv:// URIs. Fall back to public resolvers then.
+  if (mongoUri.startsWith('mongodb+srv://')) {
+    const servers = dns.getServers();
+    if (servers.length === 0 || servers.every((s) => s === '127.0.0.1' || s === '::1')) {
+      dns.setServers(['8.8.8.8', '1.1.1.1']);
+    }
   }
 
   try {
