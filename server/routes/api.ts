@@ -8,7 +8,11 @@ import {
   findHealthierAlternatives,
   VERIFIED_PRODUCT_CATALOG,
   formatProductData,
+  fetchOpenFoodFactsProduct,
 } from '../services/openFoodFacts';
+import { lookupProductDetails, getGeminiKey, generateWithFallback } from '../services/productContribution';
+import { ProductRepository, ProvenanceMethod } from '../models/Product';
+import { getRegion } from '../../shared/regions';
 import { GoogleGenAI } from '@google/genai';
 import { REGIONS } from '../../shared/regions';
 import { getDietitianOpinion } from '../services/dietitianOpinion';
@@ -65,7 +69,7 @@ router.get('/health', async (req: Request, res: Response) => {
         verifiedCatalogSize: Object.keys(VERIFIED_PRODUCT_CATALOG).length,
       },
       geminiAI: {
-        enabled: Boolean(process.env.GEMINI_API_KEY),
+        enabled: Boolean(getGeminiKey()),
       },
     },
   });
@@ -370,6 +374,162 @@ router.get('/products/search', optionalAuth, async (req: AuthRequest, res: Respo
   }
 });
 
+// ==========================================
+// Add a product that isn't in any database
+// ==========================================
+
+const NUTRIENT_LIMITS: Record<string, number> = {
+  'energy-kcal': 950,
+  sugars: 100,
+  'added-sugars': 100,
+  'saturated-fat': 100,
+  fat: 100,
+  'trans-fat': 100,
+  proteins: 100,
+  fiber: 100,
+  carbohydrates: 100,
+  salt: 100,
+  sodium: 40,
+};
+
+const str = (v: any, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+function parseImages(images: any): Array<{ mimeType: string; data: string }> {
+  if (!Array.isArray(images)) return [];
+  return images
+    .slice(0, 3)
+    .map((img) => (typeof img === 'string' ? img.match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/) : null))
+    .filter((m): m is RegExpMatchArray => Boolean(m) && m![2].length <= 4_000_000)
+    .map((m) => ({ mimeType: m[1], data: m[2] }));
+}
+
+async function profileOf(req: AuthRequest) {
+  if (!req.user) return { user: null, profile: undefined };
+  const user: any = await UserRepository.findById(req.user.id);
+  return { user, profile: user?.profile };
+}
+
+// Step 1: find ingredients & nutrition for an unknown product (label photos → Open Food Facts → AI web search)
+router.post('/products/contribute/lookup', optionalAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const barcode = str(req.body.barcode, 14);
+    const name = str(req.body.name, 120);
+    const brand = str(req.body.brand, 80);
+    if (!/^\d{6,14}$/.test(barcode)) return res.status(400).json({ error: 'Enter a valid barcode (6–14 digits)' });
+    if (!name) return res.status(400).json({ error: 'Product name is required' });
+
+    const { profile } = await profileOf(req);
+    const region = getRegion(resolveRegion(req, profile) || req.body.region);
+    const result = await lookupProductDetails({
+      barcode,
+      name,
+      brand,
+      images: parseImages(req.body.images),
+      countryTag: region.offCountry || undefined,
+      regionName: region.name,
+    });
+
+    const preview = formatProductData(
+      { ...result.draft, code: barcode, nutrients: result.draft.nutrients },
+      profile,
+      'user_submitted',
+      region.code,
+      result.provenance
+    );
+    res.json({ ...result, preview });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Product lookup failed', message: err.message });
+  }
+});
+
+// Step 2: save the reviewed product to MongoDB
+router.post('/products/contribute', optionalAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const barcode = str(req.body.barcode, 14);
+    const name = str(req.body.name, 120);
+    const brand = str(req.body.brand, 80);
+    const ingredientsText = str(req.body.ingredientsText, 4000);
+    if (!/^\d{6,14}$/.test(barcode)) return res.status(400).json({ error: 'Enter a valid barcode (6–14 digits)' });
+    if (!name || !brand) return res.status(400).json({ error: 'Product name and brand are required' });
+
+    const nutrients: Record<string, number> = {};
+    for (const [key, max] of Object.entries(NUTRIENT_LIMITS)) {
+      const v = req.body.nutrients?.[key];
+      if (v === undefined || v === null || v === '') continue;
+      const n = Number(v);
+      if (isNaN(n) || n < 0 || n > max) return res.status(400).json({ error: `Invalid value for ${key} (must be 0–${max} per 100g)` });
+      nutrients[key] = n;
+    }
+    if (!ingredientsText && Object.keys(nutrients).length < 3) {
+      return res.status(400).json({ error: 'Add the ingredients list or at least 3 nutrition values so the product can be scored' });
+    }
+
+    // Never let a submission overwrite real data, or another user's submission
+    const existing = await ProductRepository.findByBarcode(barcode);
+    if (existing?.source === 'openfoodfacts') {
+      return res.status(409).json({ error: 'This product already exists in Open Food Facts', barcode });
+    }
+    if (existing?.source === 'user_submitted' && existing.submittedBy?.id && existing.submittedBy.id !== req.user?.id) {
+      return res.status(409).json({ error: `This product was already added by ${existing.submittedBy.name}`, barcode });
+    }
+    if (!existing) {
+      const off = await fetchOpenFoodFactsProduct(barcode).catch(() => null);
+      if (off) {
+        await ProductRepository.cacheOpenFoodFacts(barcode, off).catch(() => {});
+        return res.status(409).json({ error: 'This product already exists in Open Food Facts — scan it again to see it', barcode });
+      }
+    }
+
+    const image = str(req.body.image, 200_000);
+    const allowedMethods: ProvenanceMethod[] = ['off_name_match', 'label_photo', 'ai_web_lookup', 'manual'];
+    const method = allowedMethods.includes(req.body.provenance?.method) ? req.body.provenance.method : 'manual';
+    const sources = Array.isArray(req.body.provenance?.sources)
+      ? req.body.provenance.sources
+          .slice(0, 8)
+          .map((s: any) => ({ title: str(s?.title, 200), url: str(s?.url, 1000) }))
+          .filter((s: any) => /^https?:\/\//.test(s.url))
+      : [];
+
+    const { user, profile } = await profileOf(req);
+    const data = {
+      code: barcode,
+      product_name: name,
+      brands: brand,
+      category: str(req.body.category, 80) || 'Packaged Food',
+      categories: [str(req.body.category, 80)].filter(Boolean),
+      serving_size: str(req.body.servingSize, 40) || undefined,
+      quantity: str(req.body.quantity, 40) || undefined,
+      ingredients_text: ingredientsText,
+      nutriments: nutrients,
+      allergens_tags: Array.isArray(req.body.allergensTags)
+        ? req.body.allergensTags.filter((a: any) => typeof a === 'string').slice(0, 20).map((a: string) => a.slice(0, 40))
+        : [],
+      additives_tags: Array.isArray(req.body.additivesTags)
+        ? req.body.additivesTags.filter((a: any) => typeof a === 'string').slice(0, 40).map((a: string) => a.slice(0, 20))
+        : [],
+      image_url: /^(data:image\/(?:jpeg|png|webp);base64,|https:\/\/)/.test(image) ? image : undefined,
+    };
+
+    const stored = await ProductRepository.saveUserProduct({
+      barcode,
+      data,
+      provenance: { method, note: str(req.body.provenance?.note, 500), sources, matchedBarcode: str(req.body.provenance?.matchedBarcode, 14) || undefined },
+      submittedBy: user ? { id: String(user.id || user._id), name: user.name } : null,
+    });
+
+    const product = formatProductData(
+      { ...stored.data, code: barcode },
+      profile,
+      'user_submitted',
+      resolveRegion(req, profile),
+      { ...stored.provenance, submittedByName: stored.submittedBy?.name }
+    );
+    res.status(201).json({ message: 'Product added', product });
+  } catch (err: any) {
+    res.status(500).json({ error: 'Could not save product', message: err.message });
+  }
+});
+
 // Get healthier alternatives for a product (Requirement 5)
 router.get('/products/:barcode/alternatives', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -540,15 +700,15 @@ router.post('/ai/deep-insights', async (req: Request, res: Response) => {
   try {
     const { productName, brand, ingredientsText, healthScore, allergens } = req.body;
 
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKey = getGeminiKey(); // null while .env still has the placeholder
     if (!apiKey) {
       return res.json({
         available: false,
-        message: 'Gemini API key is not configured in environment.',
+        message: 'AI analysis is not set up yet: add a Gemini API key (GEMINI_API_KEY) to the server environment.',
       });
     }
 
-    const ai = new GoogleGenAI();
+    const ai = new GoogleGenAI({ apiKey });
     const prompt = `You are an expert food scientist and clinical nutritionist. Provide a clear, educational, consumer-friendly breakdown of this packaged food:
 Product: ${productName} (${brand})
 Current Health Score: ${healthScore}/100
@@ -561,8 +721,7 @@ Please analyze:
 3. Realistic, balanced consumer takeaway (is this suitable for occasional consumption vs everyday staple?).
 Format with clean bullet points. Keep it under 250 words. Do not give medical diagnoses.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+    const response = await generateWithFallback(ai, {
       contents: prompt,
     });
 

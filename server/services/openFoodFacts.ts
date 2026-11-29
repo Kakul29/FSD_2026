@@ -4,6 +4,9 @@ import { evaluatePersonalizedWarnings, IPersonalizedAlert } from './personalized
 import { IUserProfile } from '../models/User';
 import { EXTENDED_PRODUCT_CATALOG } from '../data/productCatalog';
 import { REGIONS, getRegion, DEFAULT_REGION } from '../../shared/regions';
+import { ProductRepository, IProvenance } from '../models/Product';
+
+export type ProductDataSource = 'openfoodfacts_live' | 'verified_catalog' | 'user_submitted';
 
 export interface IFormattedProduct {
   barcode: string;
@@ -31,7 +34,138 @@ export interface IFormattedProduct {
   availableRegions: string[];
   availableInRegion: boolean;
   isLocalBrand: boolean;
-  dataSource: 'openfoodfacts_live' | 'verified_catalog';
+  dataSource: ProductDataSource;
+  provenance?: IProvenance & { submittedByName?: string };
+}
+
+const OFF_USER_AGENT = 'LabelLens - CollegeFEDProject - Version 1.0 (contact@labellens.dev)';
+
+// Only the Open Food Facts fields the app uses (keeps responses and the MongoDB cache small)
+const OFF_FIELDS = [
+  'code', 'product_name', 'product_name_en', 'brands', 'brands_tags', 'quantity', 'serving_size',
+  'image_url', 'image_front_url', 'image_front_small_url', 'categories_tags', 'countries', 'countries_tags',
+  'ingredients_text', 'ingredients_text_en', 'allergens_tags', 'traces_tags', 'additives_tags',
+  'ingredients_analysis_tags', 'nova_group', 'nutriscore_grade', 'nutriscore_score', 'nutriments',
+].join(',');
+
+const NUTRIENT_KEYS = [
+  'energy-kcal', 'energy-kj', 'energy', 'sugars', 'added-sugars', 'sodium', 'salt', 'saturated-fat', 'fat',
+  'total-fat', 'trans-fat', 'proteins', 'fiber', 'carbohydrates',
+  'fruits-vegetables-legumes-estimate-from-ingredients', 'fruits-vegetables-nuts-estimate-from-ingredients',
+];
+
+/**
+ * Normalise nutrients to plain per-100g keys (sodium & salt in grams).
+ * Open Food Facts' un-suffixed keys can be per-serving values, so the `_100g` variant always wins.
+ */
+export function normaliseNutrients(raw: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = {};
+  const read = (key: string) => {
+    const v = raw[`${key}_100g`] ?? raw[key];
+    return v !== undefined && v !== null && v !== '' && !isNaN(Number(v)) ? Number(v) : undefined;
+  };
+  for (const key of NUTRIENT_KEYS) {
+    const v = read(key);
+    if (v !== undefined) out[key] = v;
+  }
+  if (out['energy-kcal'] === undefined) {
+    const kj = out['energy-kj'] ?? out['energy'];
+    if (kj !== undefined) out['energy-kcal'] = Math.round(kj / 4.184);
+  }
+  // Nothing can contain more than 100 g of a nutrient per 100 g: such values were entered in mg
+  for (const key of ['sugars', 'added-sugars', 'salt', 'saturated-fat', 'fat', 'total-fat', 'trans-fat', 'proteins', 'fiber', 'carbohydrates']) {
+    if (out[key] !== undefined && out[key] > 100) out[key] = out[key] / 1000;
+  }
+  if (out.sodium !== undefined && out.sodium > 15) out.sodium = out.sodium / 1000; // mg → g
+  if (out.sodium === undefined && out.salt !== undefined) out.sodium = Math.round((out.salt / 2.5) * 1000) / 1000;
+  if (out.salt === undefined && out.sodium !== undefined) out.salt = Math.round(out.sodium * 2.5 * 1000) / 1000;
+  if (out.fat === undefined && out['total-fat'] !== undefined) out.fat = out['total-fat'];
+  if (out['total-fat'] === undefined && out.fat !== undefined) out['total-fat'] = out.fat;
+  const nova = raw.nova_group ?? raw['nova-group_100g'];
+  if (nova !== undefined) out.nova_group = Number(nova);
+  return out;
+}
+
+/** Fetch one product from the Open Food Facts API. Returns null when not found; throws on network errors. */
+export async function fetchOpenFoodFactsProduct(barcode: string, timeoutMs = 6000): Promise<Record<string, any> | null> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(barcode)}.json?fields=${OFF_FIELDS}`, {
+      headers: { 'User-Agent': OFF_USER_AGENT },
+      signal: controller.signal,
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`Open Food Facts responded ${res.status}`);
+    const data = await res.json();
+    return data.status === 1 && data.product ? data.product : null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/** Search Open Food Facts by free text (product name / brand). Retries once: the search service often returns 503 under load. */
+export async function searchOpenFoodFacts(
+  query: string,
+  options: { pageSize?: number; countryTag?: string; timeoutMs?: number } = {}
+): Promise<Record<string, any>[]> {
+  try {
+    return await searchOpenFoodFactsOnce(query, options);
+  } catch (err: any) {
+    if (!/\b(429|5\d\d)\b|abort/i.test(err.message || '')) throw err;
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      return await searchOpenFoodFactsOnce(query, options);
+    } catch {
+      // Classic search still down: use Open Food Facts' newer search service
+      return searchOpenFoodFactsSearchService(query, options);
+    }
+  }
+}
+
+/** search.openfoodfacts.org ("search-a-licious"), mapped to the classic product shape */
+async function searchOpenFoodFactsSearchService(
+  query: string,
+  options: { pageSize?: number; countryTag?: string; timeoutMs?: number }
+): Promise<Record<string, any>[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 6000);
+  try {
+    // Note: this service rejects country filters in the query (HTTP 400), so results are worldwide
+    const res = await fetch(
+      `https://search.openfoodfacts.org/search?q=${encodeURIComponent(query)}&page_size=${options.pageSize ?? 18}&fields=${OFF_FIELDS}`,
+      { headers: { 'User-Agent': OFF_USER_AGENT }, signal: controller.signal }
+    );
+    if (!res.ok) throw new Error(`Open Food Facts search service responded ${res.status}`);
+    const data = await res.json();
+    return (Array.isArray(data.hits) ? data.hits : []).map((h: any) => ({
+      ...h,
+      brands: Array.isArray(h.brands) ? h.brands.map((b: string) => b.replace(/^[a-z]{2}:/, '')).join(', ') : h.brands,
+    }));
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function searchOpenFoodFactsOnce(
+  query: string,
+  options: { pageSize?: number; countryTag?: string; timeoutMs?: number }
+): Promise<Record<string, any>[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 6000);
+  try {
+    const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(query)}&search_simple=1&action=process&json=1&page_size=${
+      options.pageSize ?? 18
+    }&fields=${OFF_FIELDS}${
+      options.countryTag ? `&tagtype_0=countries&tag_contains_0=contains&tag_0=${encodeURIComponent(options.countryTag)}` : ''
+    }`;
+    const res = await fetch(url, { headers: { 'User-Agent': OFF_USER_AGENT }, signal: controller.signal });
+    if (!res.ok) throw new Error(`Open Food Facts search responded ${res.status}`);
+    const data = await res.json();
+    return Array.isArray(data.products) ? data.products : [];
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 // Curated verified catalog of popular Indian & International products in India
@@ -559,8 +693,9 @@ function catalogForRegion(regionCode: string): any[] {
 export function formatProductData(
   raw: any,
   userProfile?: IUserProfile,
-  source: 'openfoodfacts_live' | 'verified_catalog' = 'openfoodfacts_live',
-  regionCode: string = userProfile?.region || DEFAULT_REGION
+  source: ProductDataSource = 'openfoodfacts_live',
+  regionCode: string = userProfile?.region || DEFAULT_REGION,
+  provenance?: IFormattedProduct['provenance']
 ): IFormattedProduct {
   const region = getRegion(regionCode);
   const barcode = raw.code || raw.barcode || 'unknown';
@@ -589,9 +724,11 @@ export function formatProductData(
     raw.categories ||
     [];
 
-  const category =
-    raw.category ||
-    (categories.length > 0 ? categories[0] : 'Packaged Food');
+  // Open Food Facts lists categories broad → specific ('plant based foods' … 'flavoured potato crisps'): use the most specific
+  const englishTags: string[] = (raw.categories_tags || []).filter((t: string) => t.startsWith('en:') && t.length > 6);
+  const offSpecific = englishTags.length ? englishTags[englishTags.length - 1].replace(/^en:/, '').replace(/-/g, ' ') : null;
+  const categoryRaw = raw.category || offSpecific || (categories.length > 0 ? categories[0] : 'Packaged Food');
+  const category = categoryRaw.charAt(0).toUpperCase() + categoryRaw.slice(1);
 
   const ingredientsText =
     raw.ingredients_text_en ||
@@ -609,11 +746,19 @@ export function formatProductData(
     raw.tracesTags ||
     (raw.traces ? raw.traces.split(',').map((s: string) => s.trim()) : []);
 
-  const nutrients = raw.nutriments || raw.nutrients || {};
-  const novaGroupRaw = nutrients.nova_group ?? raw.nova_group ?? raw.nova_groups;
+  const nutrients = normaliseNutrients(raw.nutriments || raw.nutrients || {});
+  const novaGroupRaw = raw.nova_group ?? nutrients.nova_group ?? raw.nova_groups;
+  const servingSize = raw.serving_size || raw.servingSize || '100 g';
 
-  // Run comprehensive nutrition analysis
-  const nutritionAnalysis = analyzeNutrition(nutrients, novaGroupRaw, ingredientsText);
+  // Health score from the real label: Nutri-Score 2023 + NOVA + additive/ingredient risk check
+  const nutritionAnalysis = analyzeNutrition(nutrients, novaGroupRaw, ingredientsText, {
+    additivesTags: raw.additives_tags || raw.additivesTags || [],
+    ingredientsAnalysisTags: raw.ingredients_analysis_tags || [],
+    categories: [...(raw.categories_tags || []), ...(Array.isArray(raw.categories) ? raw.categories : []), raw.category || ''],
+    productName: name,
+    servingSize: raw.quantity && /ml\b/i.test(raw.quantity) ? raw.quantity : servingSize,
+    officialNutriScoreGrade: raw.nutriscore_grade && /^[a-e]$/i.test(raw.nutriscore_grade) ? raw.nutriscore_grade : null,
+  });
 
   // Run allergen engine
   const userAllergies = userProfile?.allergies || [];
@@ -662,7 +807,7 @@ export function formatProductData(
     image,
     categories: Array.isArray(categories) ? categories : [categories],
     category,
-    servingSize: raw.serving_size || raw.servingSize || '100 g',
+    servingSize,
     ingredientsText,
     allergensTags,
     tracesTags,
@@ -679,13 +824,26 @@ export function formatProductData(
       region.code === 'ALL' ? availableRegions.length > 0 : availableRegions.includes(region.code),
     isLocalBrand: region.code !== 'ALL' && originRegion === region.code,
     dataSource: source,
+    provenance,
   };
 }
 
+/** Format a product stored in MongoDB (Open Food Facts cache or user submission) */
+function formatStored(stored: Awaited<ReturnType<typeof ProductRepository.findByBarcode>>, userProfile: IUserProfile | undefined, region: string) {
+  if (!stored) return null;
+  const source: ProductDataSource = stored.source === 'user_submitted' ? 'user_submitted' : 'openfoodfacts_live';
+  return formatProductData({ ...stored.data, code: stored.barcode }, userProfile, source, region, {
+    ...stored.provenance,
+    submittedByName: stored.submittedBy?.name,
+  });
+}
+
 /**
- * Fetch product by barcode:
- * 1. Checks verified catalog for instant high-confidence response.
- * 2. If not in curated catalog, queries Open Food Facts live API with timeout.
+ * Fetch product by barcode, preferring real label data:
+ * 1. MongoDB: user-submitted product, or a fresh (< 7 days) cached Open Food Facts record
+ * 2. Open Food Facts live API (result is cached in MongoDB)
+ * 3. Stale MongoDB cache if Open Food Facts is unreachable / rate-limited
+ * 4. Built-in demo catalog (hand-entered reference data, used only when nothing real exists)
  */
 export async function getProductByBarcode(
   barcode: string,
@@ -693,46 +851,53 @@ export async function getProductByBarcode(
   regionCode?: string
 ): Promise<IFormattedProduct | null> {
   const cleanBarcode = barcode.trim();
+  if (!/^\d{6,14}$/.test(cleanBarcode)) return null;
   const region = getRegion(regionCode || userProfile?.region).code;
 
-  // 1. Check curated catalog first
+  // 1. Our own database
+  const stored = await ProductRepository.findByBarcode(cleanBarcode).catch(() => null);
+  if (stored && (stored.source === 'user_submitted' || ProductRepository.isFresh(stored))) {
+    return formatStored(stored, userProfile, region);
+  }
+
+  // 2. Open Food Facts live (skip restricted-circulation '2…' codes used by the demo catalog / in-store labels)
+  if (!cleanBarcode.startsWith('2')) {
+    try {
+      const offProduct = await fetchOpenFoodFactsProduct(cleanBarcode);
+      if (offProduct) {
+        ProductRepository.cacheOpenFoodFacts(cleanBarcode, offProduct).catch((err) =>
+          console.warn('[Products] Could not cache Open Food Facts record:', err.message)
+        );
+        return formatProductData(offProduct, userProfile, 'openfoodfacts_live', region, {
+          method: 'openfoodfacts',
+          sources: [{ title: 'Open Food Facts', url: `https://world.openfoodfacts.org/product/${cleanBarcode}` }],
+        });
+      }
+    } catch (err: any) {
+      console.warn(`[OpenFoodFacts] Live lookup error for barcode ${cleanBarcode}:`, err.message);
+    }
+  }
+
+  // 3. Stale cache is better than nothing
+  if (stored) return formatStored(stored, userProfile, region);
+
+  // 4. Demo catalog
   if (VERIFIED_PRODUCT_CATALOG[cleanBarcode]) {
     return formatProductData(VERIFIED_PRODUCT_CATALOG[cleanBarcode], userProfile, 'verified_catalog', region);
   }
 
-  // 2. Fetch from Open Food Facts API v2
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 4500);
-
-    const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${cleanBarcode}.json`, {
-      headers: {
-        'User-Agent': 'LabelLens - CollegeFEDProject - Version 1.0 (contact@labellens.dev)',
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-
-    if (res.ok) {
-      const data = await res.json();
-      if (data.status === 1 && data.product) {
-        return formatProductData(data.product, userProfile, 'openfoodfacts_live', region);
-      }
-    }
-  } catch (err: any) {
-    console.warn(`[OpenFoodFacts] Live lookup error for barcode ${cleanBarcode}:`, err.message);
-  }
-
-  // 3. Fallback partial match in verified catalog (only for reasonably long inputs)
-  const partialMatchKey =
-    cleanBarcode.length >= 8
-      ? Object.keys(VERIFIED_PRODUCT_CATALOG).find((k) => k.includes(cleanBarcode) || cleanBarcode.includes(k))
-      : undefined;
-  if (partialMatchKey) {
-    return formatProductData(VERIFIED_PRODUCT_CATALOG[partialMatchKey], userProfile, 'verified_catalog', region);
-  }
-
   return null;
+}
+
+/** Search user-submitted products in MongoDB */
+export async function searchUserSubmittedProducts(
+  query: string,
+  userProfile?: IUserProfile,
+  regionCode?: string
+): Promise<IFormattedProduct[]> {
+  const region = getRegion(regionCode || userProfile?.region).code;
+  const stored = await ProductRepository.searchUserProducts(query).catch(() => []);
+  return stored.map((s) => formatStored(s, userProfile, region)!).filter(Boolean);
 }
 
 /**
@@ -750,8 +915,35 @@ export async function searchProducts(
   const results: IFormattedProduct[] = [];
   const seenBarcodes = new Set<string>();
 
-  // 1. Search verified catalog (products sold in the user's region) for high-quality matches
+  // 1. Products added by app users (MongoDB)
+  for (const p of await searchUserSubmittedProducts(cleanQuery, userProfile, region.code)) {
+    if (!seenBarcodes.has(p.barcode)) {
+      results.push(p);
+      seenBarcodes.add(p.barcode);
+    }
+  }
+
+  // 2. Open Food Facts live search (real label data), restricted to products sold in the region
+  try {
+    const products = await searchOpenFoodFacts(cleanQuery, { pageSize: 18, countryTag: region.offCountry || undefined, timeoutMs: 6000 });
+    for (const p of products) {
+      if (p.code && !seenBarcodes.has(p.code) && (p.product_name || p.product_name_en)) {
+        results.push(
+          formatProductData(p, userProfile, 'openfoodfacts_live', region.code, {
+            method: 'openfoodfacts',
+            sources: [{ title: 'Open Food Facts', url: `https://world.openfoodfacts.org/product/${p.code}` }],
+          })
+        );
+        seenBarcodes.add(p.code);
+      }
+    }
+  } catch (err: any) {
+    console.warn(`[OpenFoodFacts] Live search error for '${cleanQuery}':`, err.message);
+  }
+
+  // 3. Built-in demo catalog (products sold in the user's region)
   for (const item of catalogForRegion(region.code)) {
+    if (seenBarcodes.has(item.barcode)) continue;
     const searchString = `${item.name} ${item.brand} ${item.category} ${item.categories.join(' ')}`.toLowerCase();
     if (
       searchString.includes(cleanQuery) ||
@@ -760,42 +952,6 @@ export async function searchProducts(
       results.push(formatProductData(item, userProfile, 'verified_catalog', region.code));
       seenBarcodes.add(item.barcode);
     }
-  }
-
-  // 2. Query Open Food Facts Search API, restricted to products sold in the region
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
-
-    const url = `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(
-      cleanQuery
-    )}&search_simple=1&action=process&json=1&page_size=18${
-      region.offCountry
-        ? `&tagtype_0=countries&tag_contains_0=contains&tag_0=${encodeURIComponent(region.offCountry)}`
-        : ''
-    }`;
-
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': 'LabelLens - CollegeFEDProject - Version 1.0 (contact@labellens.dev)',
-      },
-      signal: controller.signal,
-    });
-    clearTimeout(timeout);
-
-    if (res.ok) {
-      const data = await res.json();
-      if (data.products && Array.isArray(data.products)) {
-        for (const p of data.products) {
-          if (p.code && !seenBarcodes.has(p.code) && (p.product_name || p.product_name_en)) {
-            results.push(formatProductData(p, userProfile, 'openfoodfacts_live', region.code));
-            seenBarcodes.add(p.code);
-          }
-        }
-      }
-    }
-  } catch (err: any) {
-    console.warn(`[OpenFoodFacts] Live search error for '${cleanQuery}':`, err.message);
   }
 
   // 3. Apply user allergen safety filtering (never recommend or rank unsafe products at top)

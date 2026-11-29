@@ -43,6 +43,36 @@ export interface IScoreComponent {
   type: 'positive' | 'negative' | 'neutral';
 }
 
+export type RiskLevel = 'high' | 'moderate' | 'low' | 'none';
+
+export interface IIngredientFinding {
+  kind: 'additive' | 'ingredient';
+  code?: string;
+  name: string;
+  function?: string;
+  risk: RiskLevel;
+  summary: string;
+  source: string;
+}
+
+export interface IScoreDetail {
+  label: string;
+  value: string;
+  points: number;
+  kind: 'negative' | 'positive' | 'info';
+  note?: string;
+}
+
+export interface IScorePillar {
+  key: 'nutrition' | 'processing' | 'ingredients';
+  label: string;
+  weight: number;
+  score: number;
+  contribution: number;
+  summary: string;
+  details: IScoreDetail[];
+}
+
 export interface INutritionAnalysis {
   healthScore: number;
   healthScoreGrade: 'A' | 'B' | 'C' | 'D' | 'E';
@@ -52,8 +82,60 @@ export interface INutritionAnalysis {
   missingDataNotes: string[];
   novaGroup: number | null;
   novaDescription: string;
+  novaSource?: 'product_data' | 'estimated_from_ingredients' | 'unknown';
   positiveAttributes: string[];
   potentialConcerns: string[];
+  nutriScore?: {
+    points: number | null;
+    grade: 'A' | 'B' | 'C' | 'D' | 'E' | null;
+    kind: 'general' | 'beverage';
+    officialGrade?: string | null;
+  };
+  pillars?: IScorePillar[];
+  ingredientFindings?: IIngredientFinding[];
+}
+
+export type ProvenanceMethod = 'openfoodfacts' | 'off_name_match' | 'label_photo' | 'ai_web_lookup' | 'manual';
+
+export interface IProvenance {
+  method: ProvenanceMethod;
+  note?: string;
+  sources?: Array<{ title: string; url: string }>;
+  matchedBarcode?: string;
+  submittedByName?: string;
+}
+
+export interface IProductDraft {
+  name: string;
+  brand: string;
+  category: string;
+  servingSize: string;
+  quantity?: string;
+  ingredientsText: string;
+  nutrients: Record<string, number>;
+  allergensTags: string[];
+  image?: string;
+  additivesTags?: string[];
+  nova_group?: number;
+}
+
+export interface IProductLookupResult {
+  draft: IProductDraft;
+  provenance: IProvenance;
+  steps: Array<{ step: string; status: 'used' | 'no_result' | 'skipped' | 'failed'; detail: string }>;
+  offCandidates: Array<{
+    barcode: string;
+    name: string;
+    brand: string;
+    image?: string;
+    quantity?: string;
+    hasIngredients: boolean;
+    hasNutrition: boolean;
+    matchScore: number;
+  }>;
+  aiAvailable: boolean;
+  found: boolean;
+  preview: IFormattedProduct;
 }
 
 export interface IAllergenMatch {
@@ -108,7 +190,8 @@ export interface IFormattedProduct {
   availableRegions: string[];
   availableInRegion: boolean;
   isLocalBrand: boolean;
-  dataSource: 'openfoodfacts_live' | 'verified_catalog';
+  dataSource: 'openfoodfacts_live' | 'verified_catalog' | 'user_submitted';
+  provenance?: IProvenance;
 }
 
 export interface IDietitianOpinion {

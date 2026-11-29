@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import { IUserProfile } from '../models/User';
 import { IFormattedProduct } from './openFoodFacts';
+import { generateWithFallback } from './productContribution';
 
 export interface IDietitianOpinion {
   verdict: 'everyday' | 'occasional' | 'rarely' | 'avoid';
@@ -247,8 +248,7 @@ Automated screening already found (respect these, especially allergens — if al
 Verdict: ${baseline.verdict}
 Watch-outs: ${baseline.watchOuts.join(' | ') || 'none'}`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+    const response = await generateWithFallback(ai, {
       contents: prompt,
       config: { responseMimeType: 'application/json' },
     });

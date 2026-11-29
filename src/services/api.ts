@@ -5,6 +5,9 @@ import {
   IAlternativesResponse,
   IDietitianOpinion,
   IDietitianReview,
+  IProductDraft,
+  IProductLookupResult,
+  IProvenance,
 } from '../types';
 
 const TOKEN_KEY = 'labellens_auth_token';
@@ -45,6 +48,14 @@ export function setStoredRegion(region: string): void {
   } catch (e) {}
 }
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 async function apiFetch<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const token = getStoredToken();
   const headers: Record<string, string> = {
@@ -64,7 +75,7 @@ async function apiFetch<T>(endpoint: string, options: RequestInit = {}): Promise
   const data = await res.json().catch(() => ({}));
 
   if (!res.ok) {
-    throw new Error(data.error || data.message || `Request failed with status ${res.status}`);
+    throw new ApiError(data.error || data.message || `Request failed with status ${res.status}`, res.status);
   }
 
   return data as T;
@@ -132,6 +143,22 @@ export const api = {
       `/api/products/search?q=${encodeURIComponent(query)}&filter=${encodeURIComponent(filter)}${
         region ? `&region=${encodeURIComponent(region)}` : ''
       }`
+    ),
+
+  // Add a product that isn't in any database
+  lookupNewProduct: (payload: { barcode: string; name: string; brand: string; images: string[]; region?: string }) =>
+    apiFetch<IProductLookupResult>(
+      `/api/products/contribute/lookup${payload.region ? `?region=${encodeURIComponent(payload.region)}` : ''}`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  contributeProduct: (
+    payload: IProductDraft & { barcode: string; image?: string; provenance: IProvenance },
+    region?: string
+  ) =>
+    apiFetch<{ message: string; product: IFormattedProduct }>(
+      `/api/products/contribute${region ? `?region=${encodeURIComponent(region)}` : ''}`,
+      { method: 'POST', body: JSON.stringify(payload) }
     ),
 
   getAlternatives: (barcode: string, region?: string) =>

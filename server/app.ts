@@ -7,7 +7,8 @@ import apiRouter from './routes/api';
 export function createApp() {
   const app = express();
   app.use(cors());
-  app.use(express.json());
+  // Larger limit so label photos (compressed client-side) can be sent when adding a product
+  app.use(express.json({ limit: '10mb' }));
   app.use('/api', apiRouter);
   return app;
 }

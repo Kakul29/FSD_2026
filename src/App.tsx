@@ -22,7 +22,8 @@ import { ProductDetailModal } from './components/ProductDetailModal';
 import { ProfileModal } from './components/ProfileModal';
 import { AuthModal } from './components/AuthModal';
 import { FavoritesModal } from './components/FavoritesModal';
-import { api, getStoredToken, clearStoredToken, getStoredRegion, setStoredRegion } from './services/api';
+import { AddProductModal } from './components/AddProductModal';
+import { api, ApiError, getStoredToken, clearStoredToken, getStoredRegion, setStoredRegion } from './services/api';
 import { IFormattedProduct, IUser, IHistoryItem } from './types';
 import { REGIONS, DEFAULT_REGION, getRegion } from '../shared/regions';
 import heroImage from './assets/images/hero_food_scanner_1792084041683.jpg';
@@ -51,6 +52,8 @@ export default function App() {
   const [recentProducts, setRecentProducts] = useState<IHistoryItem[]>([]);
   const [isLoadingProduct, setIsLoadingProduct] = useState(false);
   const [lookupError, setLookupError] = useState<string | null>(null);
+  // null = closed; '' = open without a barcode; digits = open for that barcode
+  const [addProductBarcode, setAddProductBarcode] = useState<string | null>(null);
 
   // System Health Status
   const [healthStatus, setHealthStatus] = useState<any>(null);
@@ -89,6 +92,22 @@ export default function App() {
     initApp();
   }, []);
 
+  const rememberRecent = (product: IFormattedProduct) =>
+    setRecentProducts((prev) => {
+      const filtered = prev.filter((p) => p.barcode !== product.barcode);
+      return [
+        {
+          barcode: product.barcode,
+          name: product.name,
+          brand: product.brand,
+          image: product.image,
+          healthScore: product.nutritionAnalysis.healthScore,
+          viewedAt: new Date().toISOString(),
+        },
+        ...filtered,
+      ].slice(0, 8);
+    });
+
   // Barcode Lookup Handler
   const handleBarcodeSelect = async (barcode: string) => {
     try {
@@ -96,24 +115,14 @@ export default function App() {
       setIsScannerOpen(false);
       const res = await api.getProductByBarcode(barcode, region);
       setSelectedProduct(res.product);
-
-      // Refresh recent items
-      setRecentProducts((prev) => {
-        const filtered = prev.filter((p) => p.barcode !== barcode);
-        return [
-          {
-            barcode: res.product.barcode,
-            name: res.product.name,
-            brand: res.product.brand,
-            image: res.product.image,
-            healthScore: res.product.nutritionAnalysis.healthScore,
-            viewedAt: new Date().toISOString(),
-          },
-          ...filtered,
-        ].slice(0, 8);
-      });
+      rememberRecent(res.product);
     } catch (err: any) {
-      setLookupError(err.message || 'Product not found. Please try another barcode or search by name.');
+      if (err instanceof ApiError && err.status === 404) {
+        // Unknown product: let the user add it
+        setAddProductBarcode(barcode);
+        return;
+      }
+      setLookupError(err.message || 'Product lookup failed. Please try again.');
       setTimeout(() => setLookupError(null), 5000);
     } finally {
       setIsLoadingProduct(false);
@@ -650,6 +659,33 @@ export default function App() {
         isOpen={isScannerOpen}
         onClose={() => setIsScannerOpen(false)}
         onScanSuccess={handleBarcodeSelect}
+        onAddProduct={(barcode) => {
+          setIsScannerOpen(false);
+          setAddProductBarcode(barcode || '');
+        }}
+      />
+
+      <AddProductModal
+        isOpen={addProductBarcode !== null}
+        initialBarcode={addProductBarcode || ''}
+        region={region}
+        onClose={() => setAddProductBarcode(null)}
+        onSaved={(product) => {
+          setAddProductBarcode(null);
+          setSelectedProduct(product);
+          rememberRecent(product);
+          if (currentUser) {
+            api
+              .recordHistory({
+                barcode: product.barcode,
+                name: product.name,
+                brand: product.brand,
+                image: product.image,
+                healthScore: product.nutritionAnalysis.healthScore,
+              })
+              .catch(() => {});
+          }
+        }}
       />
 
       <ProductDetailModal

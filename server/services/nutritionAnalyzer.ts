@@ -1,30 +1,38 @@
-export interface INutrientValue {
-  value: number | null;
-  unit: string;
-  isVerified: boolean;
-  status: 'verified' | 'estimated' | 'unavailable';
-}
+import { analyzeIngredients, estimateNovaGroup, IIngredientFinding } from './ingredientAnalyzer';
+import { RISK_PENALTY } from '../data/additiveRisks';
 
-export interface INutritionData {
-  calories: INutrientValue;
-  energyKj: INutrientValue;
-  sugar: INutrientValue;
-  addedSugar?: INutrientValue;
-  sodium: INutrientValue;
-  salt: INutrientValue;
-  saturatedFat: INutrientValue;
-  totalFat: INutrientValue;
-  protein: INutrientValue;
-  fibre: INutrientValue;
-  carbohydrates: INutrientValue;
-  servingSize?: string;
-}
+export type { IIngredientFinding } from './ingredientAnalyzer';
 
 export interface IScoreComponent {
   label: string;
-  points: number; // positive is good, negative is deduction
+  points: number; // contribution to the 0-100 score (negative for caps)
   reason: string;
   type: 'positive' | 'negative' | 'neutral';
+}
+
+export interface IScoreDetail {
+  label: string;
+  value: string;
+  points: number; // Nutri-Score points, or score deduction for additives
+  kind: 'negative' | 'positive' | 'info';
+  note?: string;
+}
+
+export interface IScorePillar {
+  key: 'nutrition' | 'processing' | 'ingredients';
+  label: string;
+  weight: number; // max contribution to the final score
+  score: number; // 0-100 sub-score
+  contribution: number; // weight * score / 100, rounded
+  summary: string;
+  details: IScoreDetail[];
+}
+
+export interface INutriScoreResult {
+  points: number | null;
+  grade: 'A' | 'B' | 'C' | 'D' | 'E' | null;
+  kind: 'general' | 'beverage';
+  officialGrade?: string | null; // grade published by Open Food Facts, for cross-checking
 }
 
 export interface INutritionAnalysis {
@@ -34,353 +42,343 @@ export interface INutritionAnalysis {
   calculationFormula: string;
   dataCompleteness: 'high' | 'moderate' | 'low';
   missingDataNotes: string[];
-  novaGroup: number | null; // 1, 2, 3, 4
+  novaGroup: number | null;
   novaDescription: string;
+  novaSource: 'product_data' | 'estimated_from_ingredients' | 'unknown';
   positiveAttributes: string[];
   potentialConcerns: string[];
+  nutriScore: INutriScoreResult;
+  pillars: IScorePillar[];
+  ingredientFindings: IIngredientFinding[];
 }
 
+export interface IAnalysisContext {
+  additivesTags?: string[];
+  ingredientsAnalysisTags?: string[];
+  categories?: string[];
+  productName?: string;
+  servingSize?: string;
+  officialNutriScoreGrade?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Nutri-Score 2023 point tables (Santé publique France, updated algorithm 2023)
+// Points = number of thresholds strictly exceeded.
+// ---------------------------------------------------------------------------
+const GENERAL = {
+  energyKj: [335, 670, 1005, 1340, 1675, 2010, 2345, 2680, 3015, 3350],
+  sugars: [3.4, 6.8, 10, 14, 17, 20, 24, 27, 31, 34, 37, 41, 44, 48, 51],
+  satFat: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  salt: Array.from({ length: 20 }, (_, i) => Math.round((i + 1) * 0.2 * 10) / 10),
+  protein: [2.4, 4.8, 7.2, 9.6, 12, 14, 17],
+  fibre: [3.0, 4.1, 5.2, 6.3, 7.4],
+};
+const BEVERAGE = {
+  energyKj: [30, 90, 150, 210, 240, 270, 300, 330, 360, 390],
+  sugars: [0.5, 2, 3.5, 5, 6, 7, 8, 9, 10, 11],
+  protein: [1.2, 1.5, 1.8, 2.1, 2.4, 2.7, 3.0],
+};
+
+const pointsFor = (value: number, thresholds: number[]) => thresholds.filter((t) => value > t).length;
+
+const fvlPoints = (pct: number, beverage: boolean) => {
+  if (beverage) return pct > 80 ? 6 : pct > 60 ? 4 : pct > 40 ? 2 : 0;
+  return pct > 80 ? 5 : pct > 60 ? 2 : pct > 40 ? 1 : 0;
+};
+
+const generalGrade = (p: number) => (p <= 0 ? 'A' : p <= 2 ? 'B' : p <= 10 ? 'C' : p <= 18 ? 'D' : 'E');
+const beverageGrade = (p: number) => (p <= 2 ? 'B' : p <= 6 ? 'C' : p <= 9 ? 'D' : 'E');
+
+/** Piecewise-linear interpolation through anchor points (x ascending) */
+function interpolate(x: number, anchors: Array<[number, number]>): number {
+  if (x <= anchors[0][0]) return anchors[0][1];
+  for (let i = 1; i < anchors.length; i++) {
+    const [x1, y1] = anchors[i];
+    const [x0, y0] = anchors[i - 1];
+    if (x <= x1) return y0 + ((x - x0) / (x1 - x0)) * (y1 - y0);
+  }
+  return anchors[anchors.length - 1][1];
+}
+
+// Anchors align Nutri-Score grade boundaries with this app's grade boundaries (A≥80, B≥65, C≥45, D≥30)
+const GENERAL_ANCHORS: Array<[number, number]> = [[-15, 100], [0, 80], [2, 65], [10, 45], [18, 30], [35, 0]];
+const BEVERAGE_ANCHORS: Array<[number, number]> = [[-6, 100], [2, 65], [6, 45], [9, 30], [25, 0]];
+
+const BEVERAGE_CATEGORY = /\b(beverages?|drinks?|sodas?|juices?|nectars?|soft drinks?|waters?|milks?|lassi|buttermilk|chaas|smoothies?|iced teas?|energy drinks?|colas?)\b/i;
+
+function isBeverage(categories: string[], servingSize?: string): boolean {
+  const cats = categories
+    .map((c) => c.toLowerCase().replace(/^en:/, '').replace(/-/g, ' '))
+    // 'plant based foods and beverages' is a top-level bucket that also contains crisps etc.
+    .filter((c) => !/foods and beverages/.test(c));
+  // Spoonable dairy and fats are foods, even when filed under a "Dairy & Milks" style bucket
+  if (cats.some((c) => /yog(h)?urt|curd|dahi|cheese|paneer|butter|ghee|cream|dessert|spread/.test(c))) return false;
+  if (cats.some((c) => BEVERAGE_CATEGORY.test(c) && !/powder|mix|leaf|leaves|instant|concentrate|spread|chocolate/.test(c))) return true;
+  return /\d\s*ml\b/i.test(servingSize || '') && !cats.some((c) => /sauce|ketchup|oil|syrup|honey|dressing/.test(c));
+}
+
+const NOVA_DESCRIPTIONS: Record<number, string> = {
+  1: 'NOVA 1: Unprocessed or minimally processed food (whole ingredients, fresh, dried or pasteurised)',
+  2: 'NOVA 2: Processed culinary ingredient (oils, butter, sugar, salt used in home cooking)',
+  3: 'NOVA 3: Processed food (whole foods with added salt, sugar or oil, e.g. cheese, canned foods)',
+  4: 'NOVA 4: Ultra-processed food (industrial formulation with additives such as flavour enhancers, emulsifiers or sweeteners)',
+};
+const NOVA_SCORE: Record<number, number> = { 1: 100, 2: 85, 3: 60, 4: 20 };
+
 /**
- * Calculates a transparent Health Score (0-100) based on nutritional density,
- * FSSAI thresholds, Nutri-Score principles, and NOVA processing level.
- * Avoids false precision; clearly itemizes every deduction and bonus.
+ * Health Score (0-100) built only from the product's real label data:
+ *   60% Nutrition quality – official Nutri-Score 2023 algorithm on the per-100g nutrition table
+ *   20% Processing level  – NOVA group (from Open Food Facts, or estimated from the ingredients list)
+ *   20% Ingredients & additives – each additive/ingredient checked against EFSA, WHO, IARC & FDA evaluations
+ * A product containing a high-concern ingredient (e.g. trans fat, titanium dioxide, nitrites) is capped at 40.
  */
 export function analyzeNutrition(
   nutrients: Record<string, any>,
   novaGroupRaw?: number | string | null,
-  ingredientsText?: string
+  ingredientsText?: string,
+  context: IAnalysisContext = {}
 ): INutritionAnalysis {
   const missingDataNotes: string[] = [];
-  const scoreBreakdown: IScoreComponent[] = [];
-
-  // Helper to safely extract 100g number
-  const get100g = (key: string): number | null => {
-    const val = nutrients[key] ?? nutrients[`${key}_100g`] ?? nutrients[`${key}_value`];
-    if (val !== undefined && val !== null && !isNaN(Number(val))) {
-      return Number(val);
-    }
-    return null;
-  };
-
-  const calories = get100g('energy-kcal') ?? (get100g('energy') ? Math.round(get100g('energy')! / 4.184) : null);
-  const sugar = get100g('sugars');
-  const sodium = get100g('sodium') ?? (get100g('salt') ? Math.round((get100g('salt')! / 2.5) * 1000) / 1000 : null);
-  const saturatedFat = get100g('saturated-fat');
-  const protein = get100g('proteins');
-  const fibre = get100g('fiber');
-
-  // Track completeness
-  let knownCoreCount = 0;
-  if (calories !== null) knownCoreCount++;
-  else missingDataNotes.push('Calorie/Energy data is not declared on label');
-
-  if (sugar !== null) knownCoreCount++;
-  else missingDataNotes.push('Sugar content per 100g is unavailable');
-
-  if (sodium !== null) knownCoreCount++;
-  else missingDataNotes.push('Sodium/Salt level per 100g is unavailable');
-
-  if (saturatedFat !== null) knownCoreCount++;
-  else missingDataNotes.push('Saturated fat is not specified');
-
-  if (protein !== null) knownCoreCount++;
-  else missingDataNotes.push('Protein content is not specified');
-
-  if (fibre !== null) knownCoreCount++;
-  else missingDataNotes.push('Dietary fibre is not declared');
-
-  const dataCompleteness: 'high' | 'moderate' | 'low' =
-    knownCoreCount >= 5 ? 'high' : knownCoreCount >= 3 ? 'moderate' : 'low';
-
-  // Base score starting at 60 (neutral baseline)
-  let baseScore = 60;
-  scoreBreakdown.push({
-    label: 'Baseline Score',
-    points: 60,
-    reason: 'Standard neutral baseline prior to nutrient evaluation',
-    type: 'neutral',
-  });
-
   const positiveAttributes: string[] = [];
   const potentialConcerns: string[] = [];
 
-  // 1. Protein Bonus (up to +18 points)
-  if (protein !== null) {
-    if (protein >= 15) {
-      scoreBreakdown.push({
-        label: 'High Protein',
-        points: +15,
-        reason: `${protein}g protein per 100g (excellent macronutrient density)`,
-        type: 'positive',
-      });
-      baseScore += 15;
-      positiveAttributes.push(`High protein content (${protein}g / 100g)`);
-    } else if (protein >= 8) {
-      scoreBreakdown.push({
-        label: 'Good Protein Source',
-        points: +10,
-        reason: `${protein}g protein per 100g`,
-        type: 'positive',
-      });
-      baseScore += 10;
-      positiveAttributes.push(`Good source of protein (${protein}g / 100g)`);
-    } else if (protein >= 4) {
-      scoreBreakdown.push({
-        label: 'Moderate Protein',
-        points: +5,
-        reason: `${protein}g protein per 100g`,
-        type: 'positive',
-      });
-      baseScore += 5;
-    }
-  }
+  const num = (key: string): number | null => {
+    const val = nutrients[`${key}_100g`] ?? nutrients[key];
+    return val !== undefined && val !== null && val !== '' && !isNaN(Number(val)) ? Number(val) : null;
+  };
 
-  // 2. Fibre Bonus (up to +15 points)
-  if (fibre !== null) {
-    if (fibre >= 6) {
-      scoreBreakdown.push({
-        label: 'High Dietary Fibre',
-        points: +15,
-        reason: `${fibre}g fibre per 100g (supports gut health & satiety)`,
-        type: 'positive',
-      });
-      baseScore += 15;
-      positiveAttributes.push(`High dietary fibre (${fibre}g / 100g)`);
-    } else if (fibre >= 3) {
-      scoreBreakdown.push({
-        label: 'Good Dietary Fibre',
-        points: +8,
-        reason: `${fibre}g fibre per 100g`,
-        type: 'positive',
-      });
-      baseScore += 8;
-      positiveAttributes.push(`Source of dietary fibre (${fibre}g / 100g)`);
-    }
-  }
+  const kcal = num('energy-kcal');
+  const energyKj = num('energy-kj') ?? (kcal !== null ? kcal * 4.184 : num('energy'));
+  const sugars = num('sugars');
+  const satFat = num('saturated-fat');
+  let sodiumG = num('sodium');
+  if (sodiumG !== null && sodiumG > 15) sodiumG = sodiumG / 1000; // value given in mg
+  const salt = num('salt') ?? (sodiumG !== null ? sodiumG * 2.5 : null);
+  const protein = num('proteins');
+  const fibre = num('fiber');
+  const fvl =
+    num('fruits-vegetables-legumes-estimate-from-ingredients') ??
+    num('fruits-vegetables-nuts-estimate-from-ingredients') ??
+    0;
 
-  // 3. Sugar Deductions (FSSAI Indian Guideline: >10g is medium, >22.5g is high)
-  if (sugar !== null) {
-    if (sugar > 25) {
-      const deduction = -22;
-      scoreBreakdown.push({
-        label: 'Excessive Sugar',
-        points: deduction,
-        reason: `${sugar}g sugar per 100g exceeds recommended daily thresholds`,
-        type: 'negative',
-      });
-      baseScore += deduction;
-      potentialConcerns.push(`High sugar content (${sugar}g / 100g)`);
-    } else if (sugar > 12) {
-      const deduction = -12;
-      scoreBreakdown.push({
-        label: 'Moderate Sugar',
-        points: deduction,
-        reason: `${sugar}g sugar per 100g`,
-        type: 'negative',
-      });
-      baseScore += deduction;
-      potentialConcerns.push(`Moderate sugar content (${sugar}g / 100g)`);
-    } else if (sugar <= 3) {
-      scoreBreakdown.push({
-        label: 'Low Sugar',
-        points: +8,
-        reason: `Only ${sugar}g sugar per 100g`,
-        type: 'positive',
-      });
-      baseScore += 8;
-      positiveAttributes.push(`Low in sugar (${sugar}g / 100g)`);
-    }
-  }
+  // ---------------- Ingredient findings & NOVA ----------------
+  const ingredientFindings = analyzeIngredients({
+    ingredientsText,
+    additivesTags: context.additivesTags,
+    ingredientsAnalysisTags: context.ingredientsAnalysisTags,
+    categories: context.categories,
+    productName: context.productName,
+  });
 
-  // 4. Sodium / Salt Deductions (FSSAI: >600mg sodium or >1.5g salt per 100g is high)
-  if (sodium !== null) {
-    const sodiumMg = sodium > 15 ? sodium : sodium * 1000; // detect if in grams vs mg
-    if (sodiumMg > 900) {
-      const deduction = -20;
-      scoreBreakdown.push({
-        label: 'Very High Sodium',
-        points: deduction,
-        reason: `${Math.round(sodiumMg)}mg sodium per 100g is very high`,
-        type: 'negative',
-      });
-      baseScore += deduction;
-      potentialConcerns.push(`Very high sodium (${Math.round(sodiumMg)}mg / 100g)`);
-    } else if (sodiumMg > 500) {
-      const deduction = -10;
-      scoreBreakdown.push({
-        label: 'Moderate Sodium',
-        points: deduction,
-        reason: `${Math.round(sodiumMg)}mg sodium per 100g`,
-        type: 'negative',
-      });
-      baseScore += deduction;
-      potentialConcerns.push(`Moderate sodium level (${Math.round(sodiumMg)}mg / 100g)`);
-    } else if (sodiumMg < 120) {
-      scoreBreakdown.push({
-        label: 'Low Sodium',
-        points: +6,
-        reason: `Only ${Math.round(sodiumMg)}mg sodium per 100g`,
-        type: 'positive',
-      });
-      baseScore += 6;
-      positiveAttributes.push(`Low in sodium (${Math.round(sodiumMg)}mg / 100g)`);
-    }
-  }
-
-  // 5. Saturated Fat Deductions (>5g is high, >10g is very high)
-  if (saturatedFat !== null) {
-    if (saturatedFat > 10) {
-      const deduction = -14;
-      scoreBreakdown.push({
-        label: 'High Saturated Fat',
-        points: deduction,
-        reason: `${saturatedFat}g saturated fat per 100g`,
-        type: 'negative',
-      });
-      baseScore += deduction;
-      potentialConcerns.push(`High saturated fat (${saturatedFat}g / 100g)`);
-    } else if (saturatedFat > 4) {
-      const deduction = -6;
-      scoreBreakdown.push({
-        label: 'Moderate Saturated Fat',
-        points: deduction,
-        reason: `${saturatedFat}g saturated fat per 100g`,
-        type: 'negative',
-      });
-      baseScore += deduction;
-    } else if (saturatedFat <= 1.5) {
-      scoreBreakdown.push({
-        label: 'Low Saturated Fat',
-        points: +5,
-        reason: `Low saturated fat (${saturatedFat}g / 100g)`,
-        type: 'positive',
-      });
-      baseScore += 5;
-      positiveAttributes.push(`Low saturated fat (${saturatedFat}g / 100g)`);
-    }
-  }
-
-  // 6. Energy Density (Calories)
-  if (calories !== null) {
-    if (calories > 500) {
-      const deduction = -8;
-      scoreBreakdown.push({
-        label: 'High Energy Density',
-        points: deduction,
-        reason: `${calories} kcal per 100g`,
-        type: 'negative',
-      });
-      baseScore += deduction;
-      potentialConcerns.push(`High calorie density (${calories} kcal / 100g)`);
-    }
-  }
-
-  // 7. NOVA Processing Level Analysis
-  let novaNum: number | null = null;
-  if (novaGroupRaw !== undefined && novaGroupRaw !== null) {
-    novaNum = Number(novaGroupRaw);
+  let novaGroup: number | null = null;
+  let novaSource: INutritionAnalysis['novaSource'] = 'unknown';
+  const novaParsed = Number(novaGroupRaw);
+  if (novaGroupRaw !== undefined && novaGroupRaw !== null && novaGroupRaw !== '' && [1, 2, 3, 4].includes(novaParsed)) {
+    novaGroup = novaParsed;
+    novaSource = 'product_data';
   } else if (ingredientsText) {
-    // Basic heuristic if NOVA tag is missing from API
-    const lowerIng = ingredientsText.toLowerCase();
-    if (
-      lowerIng.includes('maltodextrin') ||
-      lowerIng.includes('flavour enhancer') ||
-      lowerIng.includes('ins 621') ||
-      lowerIng.includes('ins 627') ||
-      lowerIng.includes('emulsifier') ||
-      lowerIng.includes('hydrogenated') ||
-      lowerIng.includes('artificial flavour') ||
-      lowerIng.includes('ins 150d')
-    ) {
-      novaNum = 4;
-    } else if (lowerIng.includes('salt') || lowerIng.includes('oil') || lowerIng.includes('sugar')) {
-      novaNum = 3;
-    } else {
-      novaNum = 1;
-    }
+    novaGroup = estimateNovaGroup(ingredientsText, ingredientFindings);
+    novaSource = novaGroup ? 'estimated_from_ingredients' : 'unknown';
   }
 
-  let novaDescription = 'Processing level could not be determined from available data';
-  if (novaNum === 1) {
+  // ---------------- Pillar 1: Nutri-Score 2023 ----------------
+  const beverage = isBeverage(context.categories || [], context.servingSize);
+  const T = beverage ? { ...GENERAL, ...BEVERAGE } : GENERAL;
+  const negativesKnown = [energyKj, sugars, satFat, salt].filter((v) => v !== null).length;
+
+  if (energyKj === null) missingDataNotes.push('Energy (calories) is not declared');
+  if (sugars === null) missingDataNotes.push('Sugars per 100g are not declared');
+  if (satFat === null) missingDataNotes.push('Saturated fat is not declared');
+  if (salt === null) missingDataNotes.push('Salt / sodium is not declared');
+  if (protein === null) missingDataNotes.push('Protein is not declared');
+  if (fibre === null) missingDataNotes.push('Dietary fibre is not declared (counted as 0 points, as in the official Nutri-Score)');
+
+  const nutritionDetails: IScoreDetail[] = [];
+  let nutriPoints: number | null = null;
+  let nutritionScore = 50;
+  let nutritionSummary: string;
+
+  const hasSweetener = ingredientFindings.some((f) => f.function?.toLowerCase().includes('sweetener') && f.code !== 'E420' && f.code !== 'E965');
+
+  if (negativesKnown >= 3) {
+    const ePts = energyKj !== null ? pointsFor(energyKj, T.energyKj) : 0;
+    const sPts = sugars !== null ? pointsFor(sugars, T.sugars) : 0;
+    const fPts = satFat !== null ? pointsFor(satFat, GENERAL.satFat) : 0;
+    const saPts = salt !== null ? pointsFor(salt, GENERAL.salt) : 0;
+    const swPts = beverage && hasSweetener ? 4 : 0;
+    const N = ePts + sPts + fPts + saPts + swPts;
+
+    const pPts = protein !== null ? pointsFor(protein, T.protein) : 0;
+    const fiPts = fibre !== null ? pointsFor(fibre, GENERAL.fibre) : 0;
+    const vPts = fvlPoints(fvl, beverage);
+    const proteinCounted = beverage || N < 11 || vPts >= 5;
+    const P = (proteinCounted ? pPts : 0) + fiPts + vPts;
+
+    nutriPoints = N - P;
+    const grade = (beverage ? beverageGrade(nutriPoints) : generalGrade(nutriPoints)) as INutriScoreResult['grade'];
+    nutritionScore = Math.round(interpolate(nutriPoints, beverage ? BEVERAGE_ANCHORS : GENERAL_ANCHORS));
+    nutritionSummary = `Nutri-Score ${grade} (${nutriPoints} points, ${beverage ? 'beverage' : 'general food'} algorithm 2023)`;
+
+    const maxE = T.energyKj.length;
+    nutritionDetails.push(
+      { label: 'Energy', value: energyKj !== null ? `${Math.round(energyKj / 4.184)} kcal` : 'not declared', points: -ePts, kind: ePts > 0 ? 'negative' : 'info', note: `${ePts}/${maxE} negative points` },
+      { label: 'Sugars', value: sugars !== null ? `${sugars} g` : 'not declared', points: -sPts, kind: sPts > 0 ? 'negative' : 'info', note: `${sPts}/${T.sugars.length} negative points` },
+      { label: 'Saturated fat', value: satFat !== null ? `${satFat} g` : 'not declared', points: -fPts, kind: fPts > 0 ? 'negative' : 'info', note: `${fPts}/10 negative points` },
+      { label: 'Salt', value: salt !== null ? `${Math.round(salt * 100) / 100} g` : 'not declared', points: -saPts, kind: saPts > 0 ? 'negative' : 'info', note: `${saPts}/20 negative points` }
+    );
+    if (swPts) nutritionDetails.push({ label: 'Non-sugar sweeteners', value: 'present', points: -4, kind: 'negative', note: 'Beverage rule: +4 negative points' });
+    nutritionDetails.push(
+      { label: 'Protein', value: protein !== null ? `${protein} g` : 'not declared', points: proteinCounted ? pPts : 0, kind: pPts > 0 && proteinCounted ? 'positive' : 'info', note: proteinCounted ? `${pPts}/7 positive points` : `${pPts} points not counted (negative points ≥ 11)` },
+      { label: 'Fibre', value: fibre !== null ? `${fibre} g` : 'not declared', points: fiPts, kind: fiPts > 0 ? 'positive' : 'info', note: `${fiPts}/5 positive points` },
+      { label: 'Fruit, vegetables & legumes', value: `${Math.round(fvl)}%`, points: vPts, kind: vPts > 0 ? 'positive' : 'info', note: `${vPts} positive points` }
+    );
+  } else {
+    nutritionSummary = 'Nutrition table incomplete — a neutral 50/100 is used until the label data is added';
+    missingDataNotes.unshift('Not enough nutrition data to calculate the Nutri-Score; nutrition counted as neutral (50/100)');
+  }
+
+  // ---------------- Pillar 2: Processing (NOVA) ----------------
+  const processingScore = novaGroup ? NOVA_SCORE[novaGroup] : 50;
+  const novaDescription = novaGroup
+    ? NOVA_DESCRIPTIONS[novaGroup]
+    : 'Processing level could not be determined (no ingredients list available)';
+  if (!novaGroup) missingDataNotes.push('Processing level unknown; counted as neutral (50/100)');
+
+  // ---------------- Pillar 3: Ingredients & additives ----------------
+  let ingredientScore = 100;
+  const ingredientDetails: IScoreDetail[] = [];
+  for (const f of ingredientFindings) {
+    const penalty = RISK_PENALTY[f.risk];
+    ingredientScore -= penalty;
+    if (penalty > 0) {
+      ingredientDetails.push({
+        label: f.code ? `${f.code} ${f.name}` : f.name,
+        value: `${f.risk} concern`,
+        points: -penalty,
+        kind: 'negative',
+        note: f.source,
+      });
+    }
+  }
+  ingredientScore = Math.max(0, ingredientScore);
+  const hasIngredientData = Boolean(ingredientsText?.trim()) || (context.additivesTags?.length ?? 0) > 0;
+  if (!hasIngredientData) {
+    ingredientScore = 50;
+    missingDataNotes.push('Ingredients list not available; additive check counted as neutral (50/100)');
+  }
+  const harmless = ingredientFindings.filter((f) => f.risk === 'none').length;
+  if (harmless > 0) {
+    ingredientDetails.push({ label: `${harmless} additive${harmless > 1 ? 's' : ''} with no known concern`, value: 'none', points: 0, kind: 'info' });
+  }
+
+  // ---------------- Combine ----------------
+  const pillars: IScorePillar[] = [
+    {
+      key: 'nutrition',
+      label: 'Nutrition quality',
+      weight: 60,
+      score: nutritionScore,
+      contribution: Math.round((nutritionScore * 60) / 100),
+      summary: nutritionSummary,
+      details: nutritionDetails,
+    },
+    {
+      key: 'processing',
+      label: 'Processing level',
+      weight: 20,
+      score: processingScore,
+      contribution: Math.round((processingScore * 20) / 100),
+      summary: novaGroup
+        ? `NOVA ${novaGroup}${novaSource === 'estimated_from_ingredients' ? ' (estimated from ingredients)' : ' (from product data)'}`
+        : 'Unknown',
+      details: [],
+    },
+    {
+      key: 'ingredients',
+      label: 'Ingredients & additives',
+      weight: 20,
+      score: ingredientScore,
+      contribution: Math.round((ingredientScore * 20) / 100),
+      summary: hasIngredientData
+        ? `${ingredientFindings.filter((f) => f.risk !== 'none').length} ingredient(s) of concern found`
+        : 'No ingredients list',
+      details: ingredientDetails,
+    },
+  ];
+
+  const scoreBreakdown: IScoreComponent[] = pillars.map((p) => ({
+    label: `${p.label} (${p.weight}%)`,
+    points: p.contribution,
+    reason: `${p.summary} → ${p.score}/100`,
+    type: p.score >= 65 ? 'positive' : p.score < 45 ? 'negative' : 'neutral',
+  }));
+
+  let healthScore = pillars.reduce((sum, p) => sum + p.contribution, 0);
+  const highRisk = ingredientFindings.filter((f) => f.risk === 'high');
+  if (highRisk.length > 0 && healthScore > 40) {
     scoreBreakdown.push({
-      label: 'NOVA 1: Minimally Processed',
-      points: +10,
-      reason: 'Natural or minimally altered whole food ingredients',
-      type: 'positive',
-    });
-    baseScore += 10;
-    novaDescription = 'NOVA 1: Unprocessed or minimally processed foods (whole ingredients, fresh or dried)';
-    positiveAttributes.push('Minimally processed (NOVA 1)');
-  } else if (novaNum === 2) {
-    scoreBreakdown.push({
-      label: 'NOVA 2: Culinary Ingredient',
-      points: +4,
-      reason: 'Processed culinary ingredient derived from nature (e.g. cold-pressed oils, butter, salt)',
-      type: 'positive',
-    });
-    baseScore += 4;
-    novaDescription = 'NOVA 2: Processed culinary ingredients (used in home cooking)';
-  } else if (novaNum === 3) {
-    scoreBreakdown.push({
-      label: 'NOVA 3: Processed Food',
-      points: -4,
-      reason: 'Manufactured by adding sugar, oil, or salt to whole foods (e.g., canned foods, cheeses)',
+      label: 'High-concern ingredient cap',
+      points: 40 - healthScore,
+      reason: `Contains ${highRisk.map((f) => f.name).join(', ')} — score capped at 40`,
       type: 'negative',
     });
-    baseScore -= 4;
-    novaDescription = 'NOVA 3: Processed foods (traditional preparation with added salt/sugar/oil)';
-  } else if (novaNum === 4) {
-    scoreBreakdown.push({
-      label: 'NOVA 4: Ultra-Processed Food',
-      points: -12,
-      reason: 'Formulated with industrial ingredients, additives, texturizers, and synthetic flavorings',
-      type: 'negative',
-    });
-    baseScore -= 12;
-    novaDescription = 'NOVA 4: Ultra-processed food formulation (multiple industrial additives or flavor enhancers)';
-    potentialConcerns.push('Ultra-processed food (NOVA 4)');
+    healthScore = 40;
+  }
+  healthScore = Math.max(0, Math.min(100, healthScore));
+
+  const healthScoreGrade: INutritionAnalysis['healthScoreGrade'] =
+    healthScore >= 80 ? 'A' : healthScore >= 65 ? 'B' : healthScore >= 45 ? 'C' : healthScore >= 30 ? 'D' : 'E';
+
+  // ---------------- Highlights (FSSAI / UK FOP / WHO thresholds per 100g) ----------------
+  const solidOrLiquid = beverage ? { sugarHigh: 11.25, satHigh: 2.5, saltHigh: 0.75 } : { sugarHigh: 22.5, satHigh: 5, saltHigh: 1.5 };
+  if (protein !== null && protein >= 12) positiveAttributes.push(`High in protein (${protein}g / 100g)`);
+  else if (protein !== null && protein >= 6) positiveAttributes.push(`Source of protein (${protein}g / 100g)`);
+  if (fibre !== null && fibre >= 6) positiveAttributes.push(`High in fibre (${fibre}g / 100g)`);
+  else if (fibre !== null && fibre >= 3) positiveAttributes.push(`Source of fibre (${fibre}g / 100g)`);
+  if (sugars !== null && sugars <= (beverage ? 2.5 : 5)) positiveAttributes.push(`Low in sugar (${sugars}g / 100g)`);
+  if (salt !== null && salt <= 0.3) positiveAttributes.push(`Low in salt (${Math.round(salt * 100) / 100}g / 100g)`);
+  if (satFat !== null && satFat <= 1.5) positiveAttributes.push(`Low in saturated fat (${satFat}g / 100g)`);
+  if (novaGroup === 1) positiveAttributes.push('Minimally processed (NOVA 1)');
+  if (hasIngredientData && ingredientFindings.every((f) => f.risk === 'none')) positiveAttributes.push('No additives or ingredients of concern');
+  if (ingredientsText && /millet|whole ?wheat|whole ?grain|ragi|oats|jowar|bajra|quinoa|brown rice/i.test(ingredientsText)) {
+    positiveAttributes.push('Contains whole grains / millets');
   }
 
-  // Palm oil detection
-  if (ingredientsText) {
-    const lowerIng = ingredientsText.toLowerCase();
-    if (lowerIng.includes('palm oil') || lowerIng.includes('palmolein') || lowerIng.includes('palm fat')) {
-      potentialConcerns.push('Contains Palm Oil / Palmolein');
-    }
-    if (lowerIng.includes('ins 621') || lowerIng.includes('monosodium glutamate') || lowerIng.includes('msg')) {
-      potentialConcerns.push('Contains INS 621 (Monosodium Glutamate)');
-    }
-    if (lowerIng.includes('maida') || lowerIng.includes('refined wheat flour')) {
-      potentialConcerns.push('Made with Refined Wheat Flour (Maida)');
-    }
-    if (lowerIng.includes('millet') || lowerIng.includes('whole wheat') || lowerIng.includes('ragi') || lowerIng.includes('oats')) {
-      positiveAttributes.push('Contains wholesome grains (Millets/Oats/Whole wheat)');
-    }
+  if (sugars !== null && sugars > solidOrLiquid.sugarHigh) potentialConcerns.push(`High sugar (${sugars}g / 100g)`);
+  if (salt !== null && salt > solidOrLiquid.saltHigh) potentialConcerns.push(`High salt (${Math.round(salt * 100) / 100}g / 100g)`);
+  if (satFat !== null && satFat > solidOrLiquid.satHigh) potentialConcerns.push(`High saturated fat (${satFat}g / 100g)`);
+  const transFat = num('trans-fat');
+  if (transFat !== null && transFat > 0.2) potentialConcerns.push(`Contains trans fat (${transFat}g / 100g)`);
+  if (kcal !== null && kcal > 500) potentialConcerns.push(`Very energy-dense (${Math.round(kcal)} kcal / 100g)`);
+  if (novaGroup === 4) potentialConcerns.push('Ultra-processed food (NOVA 4)');
+  for (const f of ingredientFindings) {
+    if (f.risk === 'high' || f.risk === 'moderate') potentialConcerns.push(`${f.code ? f.code + ' ' : ''}${f.name}`);
   }
 
-  // Bound score between 5 and 100
-  const finalScore = Math.max(5, Math.min(100, Math.round(baseScore)));
-
-  let healthScoreGrade: 'A' | 'B' | 'C' | 'D' | 'E';
-  if (finalScore >= 80) healthScoreGrade = 'A';
-  else if (finalScore >= 65) healthScoreGrade = 'B';
-  else if (finalScore >= 45) healthScoreGrade = 'C';
-  else if (finalScore >= 30) healthScoreGrade = 'D';
-  else healthScoreGrade = 'E';
-
-  const calculationFormula =
-    'Score = 60 (Baseline) + Protein/Fibre Bonuses - Sugar/Sodium/SatFat Deductions - NOVA 4 Processing Penalty';
+  const coreKnown = [energyKj, sugars, satFat, salt, protein, fibre].filter((v) => v !== null).length;
+  const dataCompleteness: INutritionAnalysis['dataCompleteness'] =
+    coreKnown >= 5 && hasIngredientData ? 'high' : coreKnown >= 3 ? 'moderate' : 'low';
 
   return {
-    healthScore: finalScore,
+    healthScore,
     healthScoreGrade,
     scoreBreakdown,
-    calculationFormula,
+    calculationFormula:
+      'Score = 60% Nutri-Score 2023 nutrition quality + 20% NOVA processing level + 20% ingredient & additive safety (capped at 40 if a high-concern ingredient is present)',
     dataCompleteness,
     missingDataNotes,
-    novaGroup: novaNum,
+    novaGroup,
     novaDescription,
+    novaSource,
     positiveAttributes,
     potentialConcerns,
+    nutriScore: {
+      points: nutriPoints,
+      grade: nutriPoints === null ? null : ((beverage ? beverageGrade(nutriPoints) : generalGrade(nutriPoints)) as INutriScoreResult['grade']),
+      kind: beverage ? 'beverage' : 'general',
+      officialGrade: context.officialNutriScoreGrade ? context.officialNutriScoreGrade.toUpperCase() : null,
+    },
+    pillars,
+    ingredientFindings,
   };
 }

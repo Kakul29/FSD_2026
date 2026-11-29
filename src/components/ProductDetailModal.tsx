@@ -17,10 +17,118 @@ import {
   RefreshCw,
   Stethoscope,
 } from 'lucide-react';
-import { IFormattedProduct, IAlternativesResponse, IUser, IDietitianOpinion, IDietitianReview } from '../types';
+import {
+  IFormattedProduct,
+  IAlternativesResponse,
+  IUser,
+  IDietitianOpinion,
+  IDietitianReview,
+  IIngredientFinding,
+  RiskLevel,
+} from '../types';
 import { api } from '../services/api';
 import { HealthScoreModal } from './HealthScoreModal';
 import { Stars, verdictLabel, verdictStyle } from './DietitianPortal';
+
+const RISK_STYLE: Record<RiskLevel, { label: string; chip: string; dot: string }> = {
+  high: { label: 'High concern', chip: 'bg-rose-100 text-rose-800 border-rose-200', dot: 'bg-rose-500' },
+  moderate: { label: 'Moderate concern', chip: 'bg-amber-100 text-amber-900 border-amber-200', dot: 'bg-amber-500' },
+  low: { label: 'Low concern', chip: 'bg-stone-100 text-stone-700 border-stone-200', dot: 'bg-stone-400' },
+  none: { label: 'No known concern', chip: 'bg-emerald-50 text-emerald-800 border-emerald-200', dot: 'bg-emerald-500' },
+};
+
+const IngredientFindings: React.FC<{ findings: IIngredientFinding[] }> = ({ findings }) => {
+  const [showHarmless, setShowHarmless] = useState(false);
+  const concerns = findings.filter((f) => f.risk !== 'none');
+  const harmless = findings.filter((f) => f.risk === 'none');
+  return (
+    <div className="p-4 bg-white rounded-xl border border-stone-200 space-y-3">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-semibold text-stone-500 uppercase">What's in it — ingredient check</span>
+        <span className="text-[11px] text-stone-400">Based on EFSA, WHO, IARC & FDA evaluations</span>
+      </div>
+      {concerns.length === 0 && (
+        <p className="text-xs text-emerald-800 flex items-center gap-1.5">
+          <CheckCircle className="w-3.5 h-3.5" /> No additives or ingredients of concern found.
+        </p>
+      )}
+      <ul className="space-y-2.5">
+        {concerns.map((f, i) => (
+          <li key={i} className="text-xs space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`w-2 h-2 rounded-full ${RISK_STYLE[f.risk].dot}`} />
+              <span className="font-semibold text-stone-900">
+                {f.code ? `${f.code} · ` : ''}
+                {f.name}
+              </span>
+              {f.function && <span className="text-stone-500">({f.function})</span>}
+              <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${RISK_STYLE[f.risk].chip}`}>
+                {RISK_STYLE[f.risk].label}
+              </span>
+            </div>
+            <p className="text-stone-700 leading-relaxed pl-4">{f.summary}</p>
+            <p className="text-[10px] text-stone-400 pl-4">Source: {f.source}</p>
+          </li>
+        ))}
+      </ul>
+      {harmless.length > 0 && (
+        <div className="pt-1 border-t border-stone-100">
+          <button onClick={() => setShowHarmless((v) => !v)} className="text-[11px] text-emerald-800 font-semibold underline underline-offset-2">
+            {showHarmless ? 'Hide' : 'Show'} {harmless.length} additive{harmless.length > 1 ? 's' : ''} with no known concern
+          </button>
+          {showHarmless && (
+            <ul className="mt-2 flex flex-wrap gap-1.5">
+              {harmless.map((f, i) => (
+                <li key={i} title={f.summary} className="px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50 text-[11px] text-emerald-900">
+                  {f.code ? `${f.code} ` : ''}
+                  {f.name}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const DataSourceBadge: React.FC<{ product: IFormattedProduct }> = ({ product }) => {
+  const p = product.provenance;
+  let text: string;
+  let tone = 'text-stone-500';
+  if (product.dataSource === 'user_submitted') {
+    const by = p?.submittedByName ? ` by ${p.submittedByName}` : '';
+    const how =
+      p?.method === 'label_photo'
+        ? 'read from label photos'
+        : p?.method === 'off_name_match'
+        ? 'copied from a matching Open Food Facts product'
+        : p?.method === 'ai_web_lookup'
+        ? 'found by AI web search'
+        : 'entered manually';
+    text = `Added${by} · ${how}`;
+    tone = p?.method === 'ai_web_lookup' || p?.method === 'manual' ? 'text-amber-800' : 'text-stone-500';
+  } else if (product.dataSource === 'openfoodfacts_live') {
+    text = 'Label data from Open Food Facts';
+  } else {
+    text = 'Reference data from the built-in demo catalog (approximate)';
+    tone = 'text-amber-800';
+  }
+  const link = p?.sources?.[0]?.url;
+  return (
+    <p className={`text-[11px] pt-1 ${tone}`}>
+      {text}
+      {link && (
+        <>
+          {' · '}
+          <a href={link} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+            source
+          </a>
+        </>
+      )}
+    </p>
+  );
+};
 
 interface ProductDetailModalProps {
   product: IFormattedProduct | null;
@@ -146,8 +254,10 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       if (res.available && res.insights) {
         setAiInsights(res.insights);
       } else {
+        // Show the server's actual reason (missing key, invalid key, quota…) instead of a generic message
         setAiInsights(
-          'Gemini AI insights are running in offline mode. Review the verified FSSAI nutritional metrics, allergen alerts, and itemized ledger below.'
+          (res as any).message ||
+            ((res as any).error ? `AI analysis failed: ${(res as any).error}` : 'AI analysis is unavailable right now.')
         );
       }
     } catch (err: any) {
@@ -302,6 +412,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                   <span>How is this calculated?</span>
                 </button>
               </div>
+
+              <DataSourceBadge product={product} />
             </div>
           </div>
 
@@ -518,6 +630,11 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               {product.ingredientsText || 'Detailed ingredients list is not declared on this product record.'}
             </p>
           </div>
+
+          {/* Ingredient & additive risk analysis */}
+          {nutritionAnalysis.ingredientFindings && nutritionAnalysis.ingredientFindings.length > 0 && (
+            <IngredientFindings findings={nutritionAnalysis.ingredientFindings} />
+          )}
 
           {/* AI Insights (Gemini) */}
           <div className="p-4 bg-stone-100/70 rounded-xl border border-stone-200 space-y-2">
