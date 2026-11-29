@@ -1,4 +1,4 @@
-import { n, ICatalogEntry } from './catalogHelpers';
+import { n, ICatalogEntry } from './helpers';
 
 // Additional everyday Indian supermarket & kirana products, grouped by aisle.
 // Nutrition values are per 100 g / 100 ml, based on typical published pack labels.

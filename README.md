@@ -1,159 +1,116 @@
-# LabelLens — AI-Powered Food Scanner
+# LabelLens — know what's in your food
 
-> **"Know what's in your food."**  
-> A production-grade College FED (Front-End Development) MERN application designed to help consumers understand packaged food ingredients, compare nutrition, uncover industrial ultra-processing, detect personal allergens, and discover verified healthier alternatives.
+Scan a packaged food's barcode and LabelLens shows a **health score built from the product's real label**, flags harmful additives and ingredients (with sources), warns about your allergies, and suggests healthier alternatives in the same category.
 
----
-
-## 1. Architectural Highlights
-
-- **Frontend**: React 19 SPA with TypeScript, Tailwind CSS v4, Lucide icons, responsive mobile/desktop design.
-- **Backend**: Express.js REST API running on Node.js v22.
-- **Database**: MongoDB with Mongoose object modeling (`User` schema with dietary profiles, history, and favorites), plus an automatic resilient in-memory storage adapter for zero-configuration out-of-the-box evaluations.
-- **Authentication**: Salted password hashing with `bcryptjs`, session-safe stateless JSON Web Tokens (`jsonwebtoken`), and client-side Bearer authorization header injection.
-- **External Data Source**: Live Open Food Facts API v2 integration with Indian and international brand coverage, complemented by a curated FSSAI-verified backup catalog for sub-second offline reliability.
-- **AI Engine**: Google Gemini API (`@google/genai`) for deep consumer food science insights and additive breakdown.
+Built with **MongoDB, Express, React and Node.js** (TypeScript, Vite, Tailwind CSS).
 
 ---
 
-## Project Structure
+## Features
 
-LabelLens uses a single-repository architecture. The frontend and backend are organized into separate directories and work together as one application.
+- **Barcode scanner** — live camera (ZXing-C++ WebAssembly, or the browser's built-in detector where available), scan from a photo, or type the digits.
+- **Real product data** — looked up on [Open Food Facts](https://world.openfoodfacts.org) and cached in MongoDB.
+- **Health score (0–100)** — 60% Nutri-Score 2023 nutrition quality, 20% NOVA processing level, 20% ingredient & additive safety. Every point is explained in the "How is this calculated?" view.
+- **Ingredient check** — each additive (INS / E-number) and ingredient of concern is matched against EFSA, WHO, IARC and FDA evaluations.
+- **Add a missing product** — if a barcode isn't found, users can add it: the app reads label photos (Gemini), matches the product on Open Food Facts by name, or searches the web (Gemini + Google Search), then the user reviews and saves it.
+- **Personal profile** — allergies (red / amber / green alerts), diets, goals and health conditions.
+- **Healthier alternatives**, **favourites**, **history**, **AI food-scientist analysis** and a **dietitian portal** where registered dietitians review products.
+
+---
+
+## Project structure
 
 ```text
-FSD_2-26/
-├── src/                    # FRONTEND — React application
-│   ├── components/         # Reusable UI components
-│   ├── services/           # API communication
-│   └── ...                 # Other frontend files
-├── server/                 # BACKEND — Express API modules
-│   ├── db.ts                # MongoDB connection
-│   ├── models/              # Mongoose schemas and data access
-│   ├── middleware/          # Authentication middleware
-│   ├── routes/              # API endpoints
-│   └── services/            # Product analysis and external API logic
-├── server.ts                # Node.js / Express server entry point
-├── index.html               # Frontend HTML entry point
-├── package.json             # Dependencies and scripts
-├── vite.config.ts           # Vite development configuration
-├── tsconfig.json            # TypeScript configuration
-├── .env.example             # Environment variable template
-├── .gitignore               # Files excluded from Git
-└── README.md                # Project documentation
+├── index.html                  # HTML entry for the React app
+├── src/                        # FRONTEND (React)
+│   ├── main.tsx                # Picks the shopper app or the /dietitian portal
+│   ├── App.tsx                 # Main page: search, scan, results, recent items
+│   ├── components/             # Modals and UI (scanner, product details, add product, profile…)
+│   ├── lib/barcodeScanner.ts   # Barcode decoding (ZXing WebAssembly / native detector)
+│   ├── services/api.ts         # All calls to the backend API
+│   ├── types.ts                # Shared TypeScript types for the frontend
+│   ├── index.css               # Tailwind CSS
+│   └── assets/                 # Images
+│
+├── server/                     # BACKEND (Express API)
+│   ├── index.ts                # Local server entry (npm run dev / npm start)
+│   ├── vercelEntry.ts          # Vercel serverless entry
+│   ├── app.ts                  # Express app setup
+│   ├── db.ts                   # MongoDB connection (falls back to in-memory storage)
+│   ├── routes/api.ts           # All /api endpoints
+│   ├── middleware/auth.ts      # JWT login tokens
+│   ├── models/                 # MongoDB models: User, Product, DietitianReview
+│   ├── services/
+│   │   ├── openFoodFacts.ts        # Product lookup, search, alternatives
+│   │   ├── nutritionAnalyzer.ts    # Health score (Nutri-Score + NOVA + additives)
+│   │   ├── ingredientAnalyzer.ts   # Finds additives / ingredients of concern in a label
+│   │   ├── productContribution.ts  # "Add a product" pipeline + Gemini helpers
+│   │   ├── allergenEngine.ts       # Allergy alerts
+│   │   ├── personalizedWarnings.ts # Warnings for diets, goals and health conditions
+│   │   └── dietitianOpinion.ts     # Dietitian-style verdict (AI or rule-based)
+│   └── data/
+│       ├── additiveRisks.ts    # Additive & ingredient risk knowledge base (with sources)
+│       └── catalog/            # Built-in demo catalog (approximate, fallback only)
+│
+├── shared/regions.ts           # Shopping regions, used by frontend and backend
+├── scripts/build-vercel.mjs    # Builds the Vercel deployment bundle
+├── vercel.json                 # Vercel settings
+└── .env.example                # Template for environment variables
 ```
-
-### Frontend — React
-
-The frontend is responsible for the user interface and interactions, including:
-
-- Barcode scanning and manual barcode entry.
-- Food craving search and product browsing.
-- Nutrition analysis and health score presentation.
-- Allergen alerts and healthier alternative comparisons.
-- User registration, login, profile and favorites interfaces.
-
-The frontend communicates with the backend through HTTP API requests.
-
-### Backend — Node.js and Express.js
-
-The backend handles application logic and data processing, including:
-
-- REST API endpoints and request validation.
-- User registration, login and JWT authentication.
-- User profiles, dietary preferences and favorites.
-- MongoDB access through Mongoose when a database connection is configured.
-- Product lookup through Open Food Facts.
-- Nutrition analysis, allergen detection and healthier alternative selection.
-
-### Database — MongoDB and Mongoose
-
-MongoDB is the intended persistent database. Mongoose defines and manages the application's data models. When a live MongoDB connection is unavailable, the current application may use an in-memory fallback; data stored only in memory is not persistent across server restarts.
-
-### Application Flow
-
-1. The user interacts with the React frontend.
-2. The frontend sends requests to the Express backend.
-3. The backend processes requests, checks relevant data and calls external product services when required.
-4. User data is stored in MongoDB when a live database connection is available.
-5. The backend returns results to the frontend for display.
-
-**Technology stack:** MongoDB, Express.js, React, Node.js, TypeScript, Vite, Mongoose and JWT authentication.
 
 ---
 
-## 3. Local Setup & Execution Instructions
+## Running locally
 
-### Prerequisites
-- Node.js >= 20.x
-- npm >= 9.x
-- (Optional) Local MongoDB server or MongoDB Atlas cluster URI
+Requires **Node.js 20+**.
 
-### Step 1: Clone and Install Dependencies
 ```bash
-git clone <repository-url>
-cd labellens
 npm install
+cp .env.example .env     # then fill in your values (see below)
+npm run dev              # http://localhost:3000 (or the PORT in .env)
 ```
 
-### Step 2: Configure Environment
-Copy the example environment file:
-```bash
-cp .env.example .env
-```
-*(If `MONGODB_URI` is omitted or local MongoDB is not running, LabelLens will automatically activate its internal resilient Mongoose storage adapter, enabling all user profiles, login, and favorites to work seamlessly without crashing!)*
+| Script | What it does |
+| --- | --- |
+| `npm run dev` | Start the API and the React app with hot reload |
+| `npm run build` | Build the frontend into `dist/` |
+| `npm start` | Start the server (set `NODE_ENV=production` to serve `dist/`) |
+| `npm run build:vercel` | Build the frontend and the Vercel bundle |
+| `npm run typecheck` | Check TypeScript types |
 
-### Step 3: Run the Application
-In development:
-```bash
-npm run dev
-```
-In production:
-```bash
-npm run build
-npm start
-```
-The application will be live at `http://localhost:3000`.
+### Environment variables
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `MONGODB_URI` | Recommended | MongoDB Atlas connection string. Without it, data is kept in memory and lost on restart. |
+| `JWT_SECRET` | **Yes in production** | Long random string used to sign login tokens. |
+| `GEMINI_API_KEY` | Optional | Enables AI analysis, AI dietitian opinion, label-photo reading and AI web lookup. Get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). |
+| `GEMINI_MODEL` | Optional | Override the Gemini model (default `gemini-3.8-flash`). |
+| `PORT` | Optional | Local server port (default `3000`). |
+
+> Live camera scanning needs **https** or **localhost**. On a phone, use the deployed https link — or "Scan from photo", which works everywhere.
 
 ---
 
-## 4. Key Functional Modules
+## Deploying to Vercel
 
-### A. Barcode Scanner & Manual Lookup
-- Uses device camera stream via `html5-qrcode` with camera switching.
-- Allows instant manual barcode entry.
-- Preloaded with verified test products:
-  - `8901058862392`: Maggi 2-Minute Masala Noodles (Nestlé)
-  - `8906109960012`: Slurrp Farm Millet Noodles (Foxtail & Little Millet)
-  - `8901491365412`: Doritos Cheese Supreme Nacho Chips
-  - `8904004400123`: Cornitos Nacho Crisps (Gluten Free)
-  - `8901491101836`: Parle-G Original Gluco Biscuits
-  - `8901063012218`: Britannia NutriChoice Digestive High Fibre
-  - `8801043002883`: Nongshim Shin Ramyun Spicy Ramen
-  - `8906082520012`: Epigamia Greek Yogurt (High Protein)
-  - `7622201124567`: Cadbury Dairy Milk Chocolate
+1. Push to GitHub and import the repository in Vercel (settings come from `vercel.json`).
+2. Add `MONGODB_URI`, `JWT_SECRET` and `GEMINI_API_KEY` under **Project → Settings → Environment Variables**.
+3. In MongoDB Atlas → **Network Access**, allow `0.0.0.0/0` (Vercel has no fixed IP addresses).
+4. Deploy. The frontend is served as static files and `/api/*` runs as a serverless function.
 
-### B. Transparent Health Score (0-100)
-- Calculated using FSSAI guidelines, Nutri-Score nutrient density algorithms, and NOVA processing penalties:
-  - **Baseline**: 60 points
-  - **Positive Points**: Protein (+5 to +15 pts), Dietary Fibre (+8 to +15 pts), Low Sugar (+8 pts), Low Sodium (+6 pts), NOVA 1 whole food (+10 pts)
-  - **Deductions**: Excessive Sugar (-12 to -22 pts), High Sodium (-10 to -20 pts), High Saturated Fat (-6 to -14 pts), High Calorie Density (-8 pts), NOVA 4 Ultra-processing (-12 pts)
-- An interactive **Health Score Ledger** modal itemizes every single point addition and deduction.
+---
 
-### C. Allergen Alerts (Red / Amber / Green)
-- Checks user-declared allergies against ingredients list, official allergen tags, and cross-contamination traces.
-  - **RED**: Allergen match found (e.g. explicit label listing or synonym match like whey/casein for milk).
-  - **AMBER**: Incomplete or ambiguous manufacturer declarations.
-  - **GREEN**: No match detected, paired with an explicit mandatory packaging disclaimer.
-- Allergy alerts take strict precedence over health scores.
+## How the health score works
 
-### D. Healthier Alternatives Engine
-- Finds up to 6 suitable products in the exact same food category.
-- Evaluates per-100g nutrient deltas (sugar, sodium, protein, fibre).
-- Highlights concrete trade-offs (e.g., lower sodium but slightly higher saturated fat).
-- Strictly filters out products conflicting with user allergies.
+| Part | Weight | Based on |
+| --- | --- | --- |
+| Nutrition quality | 60% | Official **Nutri-Score 2023** algorithm on the per-100 g nutrition table (energy, sugars, saturated fat, salt vs. protein, fibre, fruit/veg) |
+| Processing level | 20% | **NOVA** group 1–4 (from Open Food Facts, or estimated from the ingredients list) |
+| Ingredients & additives | 20% | Each additive / ingredient of concern lowers the score by its risk level (high / moderate / low), using EFSA, WHO, IARC and FDA evaluations |
 
-### E. Health-Check Endpoint
-```http
-GET /api/health
-```
-Returns system runtime status, MongoDB connectivity, and Open Food Facts API latency.
+A product containing a high-concern ingredient (e.g. trans fat, titanium dioxide, nitrites) is capped at 40. Missing label data is treated as neutral and listed in the score view.
+
+Grades: **A** ≥ 80 · **B** ≥ 65 · **C** ≥ 45 · **D** ≥ 30 · **E** < 30.
+
+This app gives general information, not medical advice. Always check the physical pack, especially for allergens.

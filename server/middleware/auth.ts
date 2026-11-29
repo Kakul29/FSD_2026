@@ -1,7 +1,12 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 
+// The fallback is only for local development. In production always set JWT_SECRET:
+// anyone who knows the secret can forge login tokens.
 const JWT_SECRET = process.env.JWT_SECRET || 'labellens_secure_jwt_secret_college_fed_fed2026';
+if (!process.env.JWT_SECRET && (process.env.NODE_ENV === 'production' || process.env.VERCEL)) {
+  console.warn('[LabelLens] JWT_SECRET is not set — using the insecure development default. Set it in your environment.');
+}
 
 export interface AuthRequest extends Request {
   user?: {

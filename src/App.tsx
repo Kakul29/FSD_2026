@@ -26,7 +26,7 @@ import { AddProductModal } from './components/AddProductModal';
 import { api, ApiError, getStoredToken, clearStoredToken, getStoredRegion, setStoredRegion } from './services/api';
 import { IFormattedProduct, IUser, IHistoryItem } from './types';
 import { REGIONS, DEFAULT_REGION, getRegion } from '../shared/regions';
-import heroImage from './assets/images/hero_food_scanner_1792084041683.jpg';
+import heroImage from './assets/hero.jpg';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<IUser | null>(null);

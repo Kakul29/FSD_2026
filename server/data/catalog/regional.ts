@@ -1,6 +1,6 @@
-import { REGIONS } from '../../shared/regions';
-import { n, ICatalogEntry, toCatalogRecord } from './catalogHelpers';
-import { INDIA_EXTRA_ENTRIES } from './indiaCatalog';
+import { REGIONS } from '../../../shared/regions';
+import { n, ICatalogEntry, toCatalogRecord } from './helpers';
+import { INDIA_EXTRA_ENTRIES } from './india';
 
 // Extended catalog of everyday supermarket products across regions.
 // Nutrition values are per 100 g / 100 ml, based on typical published pack labels.
@@ -1580,4 +1580,4 @@ const ENTRIES: ICatalogEntry[] = [
   },
 ];
 
-export const EXTENDED_PRODUCT_CATALOG: Record<string, any> = toCatalogRecord([...ENTRIES, ...INDIA_EXTRA_ENTRIES]);
+export const REGIONAL_CATALOG: Record<string, any> = toCatalogRecord([...ENTRIES, ...INDIA_EXTRA_ENTRIES]);

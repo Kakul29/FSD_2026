@@ -6,10 +6,10 @@ import {
   getProductByBarcode,
   searchProducts,
   findHealthierAlternatives,
-  VERIFIED_PRODUCT_CATALOG,
   formatProductData,
   fetchOpenFoodFactsProduct,
 } from '../services/openFoodFacts';
+import { DEMO_PRODUCT_CATALOG } from '../data/catalog';
 import { lookupProductDetails, getGeminiKey, generateWithFallback } from '../services/productContribution';
 import { ProductRepository, ProvenanceMethod } from '../models/Product';
 import { getRegion } from '../../shared/regions';
@@ -66,7 +66,7 @@ router.get('/health', async (req: Request, res: Response) => {
       openFoodFacts: {
         status: offApiStatus,
         latencyMs: offApiLatencyMs,
-        verifiedCatalogSize: Object.keys(VERIFIED_PRODUCT_CATALOG).length,
+        demoCatalogSize: Object.keys(DEMO_PRODUCT_CATALOG).length,
       },
       geminiAI: {
         enabled: Boolean(getGeminiKey()),
