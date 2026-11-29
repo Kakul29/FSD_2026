@@ -29,14 +29,14 @@ await build({
   platform: 'node',
   target: 'node22',
   format: 'cjs',
-  // Optional MongoDB driver add-ons that are loaded lazily only when configured
+  // Optional MongoDB driver add-ons, loaded lazily only when configured (not installed, so left out).
+  // Do NOT add 'gcp-metadata' here: the Gemini SDK (@google/genai) requires it at startup.
   external: [
     'kerberos',
     'snappy',
     '@mongodb-js/zstd',
     'mongodb-client-encryption',
     '@aws-sdk/credential-providers',
-    'gcp-metadata',
     'socks',
     'aws4',
   ],
