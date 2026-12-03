@@ -45,13 +45,17 @@ export interface ILookupResult {
   found: boolean;
 }
 
-export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+// Flash-Lite by default: on Google's free tier the newest full Flash model allows only ~20 requests a day,
+// while Flash-Lite models have far larger quotas and stay fast when demand is high.
+export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 
-// Tried in order when the preferred model is overloaded (503), rate-limited (429), too slow, or retired (404).
-// Flash-Lite is second because it stays fast when the bigger Flash models are under heavy demand.
-const GEMINI_FALLBACK_MODELS = [GEMINI_MODEL, 'gemini-3.1-flash-lite', 'gemini-3.5-flash'].filter(
-  (m, i, all) => all.indexOf(m) === i
-);
+// Tried in order when a model is overloaded (503), out of quota (429), too slow, or retired (404).
+const GEMINI_FALLBACK_MODELS = [
+  GEMINI_MODEL,
+  'gemini-flash-lite-latest',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash',
+].filter((m, i, all) => all.indexOf(m) === i);
 
 export function getGeminiKey(): string | null {
   const key = process.env.GEMINI_API_KEY?.trim();
@@ -66,29 +70,36 @@ const isTransientOrRetired = (err: any) =>
 const isTimeout = (err: any) => err?.name === 'AbortError' || err?.name === 'TimeoutError' || /aborted/i.test(String(err?.message));
 
 /**
- * generateContent with resilience: every attempt has a time limit. The preferred model gets one quick
- * retry after a 503/429 (not after a timeout — a slow model won't be faster a second later), then the
- * fallback models are tried. Throws the last error only if every model fails.
+ * generateContent with resilience, inside one total time budget so the request always finishes before
+ * Vercel's function time limit (a request cut off by Vercel shows the user a 504 instead of any fallback).
+ * The preferred model may use up to ~55% of the budget (one quick retry after a 503/429, none after a
+ * timeout — a slow model won't be faster a second later); the fallback models share what's left.
+ * Throws the last error if every model fails or the budget runs out.
  */
 export async function generateWithFallback(
   ai: GoogleGenAI,
   params: Omit<Parameters<GoogleGenAI['models']['generateContent']>[0], 'model'>,
-  timeoutMs = 20_000
+  budgetMs = 20_000
 ) {
-  let lastError: any;
+  const deadline = Date.now() + budgetMs;
+  let lastError: any = new Error('AI request timed out');
   for (const [i, model] of GEMINI_FALLBACK_MODELS.entries()) {
     for (let attempt = 0; attempt < (i === 0 ? 2 : 1); attempt++) {
+      const remaining = deadline - Date.now();
+      if (remaining < 2_000) throw lastError; // not enough time left for a useful answer
+      const attemptMs = i === 0 ? Math.min(remaining, Math.round(budgetMs * 0.55)) : remaining;
       try {
         return await ai.models.generateContent({
           ...params,
           model,
-          config: { ...params.config, abortSignal: AbortSignal.timeout(timeoutMs) },
+          config: { ...params.config, abortSignal: AbortSignal.timeout(attemptMs) },
         });
       } catch (err: any) {
         lastError = err;
         if (!isTransientOrRetired(err)) throw err;
-        if (isTimeout(err)) break;
-        if (attempt === 0 && i === 0) await new Promise((r) => setTimeout(r, 1200));
+        // No retry after a timeout or an exhausted quota (429): neither recovers a second later
+        if (isTimeout(err) || /\b429\b|RESOURCE_EXHAUSTED/.test(String(err?.message))) break;
+        if (attempt === 0 && i === 0) await new Promise((r) => setTimeout(r, 1000));
       }
     }
     console.warn(`[Gemini] ${model} unavailable, trying next model`);
@@ -321,7 +332,7 @@ ${AI_PRODUCT_SHAPE}`;
   const response = await generateWithFallback(ai, {
     contents: prompt,
     config: { tools: [{ googleSearch: {} }], temperature: 0 },
-  }, 45_000); // web searching takes longer
+  }, 22_000); // whole "Add a product" lookup must fit in the 60 s function limit
 
   const parsed = parseJsonLoose(response.text || '{}');
   const draft = draftFromAi(parsed, name, brand);

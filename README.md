@@ -85,7 +85,7 @@ npm run dev              # http://localhost:3000 (or the PORT in .env)
 | `MONGODB_URI` | Recommended | MongoDB Atlas connection string. Without it, data is kept in memory and lost on restart. |
 | `JWT_SECRET` | **Yes in production** | Long random string used to sign login tokens. |
 | `GEMINI_API_KEY` | Optional | Enables AI analysis, AI dietitian opinion, label-photo reading and AI web lookup. Get one at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). |
-| `GEMINI_MODEL` | Optional | Override the Gemini model (default `gemini-3.8-flash`). |
+| `GEMINI_MODEL` | Optional | Override the Gemini model (default `gemini-3.5-flash-lite`, which has a much larger free-tier quota than the full Flash models). |
 | `PORT` | Optional | Local server port (default `3000`). |
 
 > Live camera scanning needs **https** or **localhost**. On a phone, use the deployed https link — or "Scan from photo", which works everywhere.

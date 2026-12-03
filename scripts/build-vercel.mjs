@@ -48,7 +48,7 @@ await build({
 writeFileSync(path.join(funcDir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
 writeFileSync(
   path.join(funcDir, '.vc-config.json'),
-  JSON.stringify({ runtime: 'nodejs22.x', handler: 'index.js', launcherType: 'Nodejs', maxDuration: 30 }, null, 2)
+  JSON.stringify({ runtime: 'nodejs22.x', handler: 'index.js', launcherType: 'Nodejs', maxDuration: 60 }, null, 2)
 );
 
 // 3. Routing: real files first, /api/* to the function, everything else to the SPA
